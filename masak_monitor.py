@@ -712,16 +712,18 @@ def build_email_html(findings, official_updates, stats):
 
 def send_email(html_content, total_count):
     today_str = datetime.now(TR_TZ).strftime("%d.%m.%Y")
+    recipients = [addr.strip() for addr in RECIPIENT_EMAIL.split(",") if addr.strip()]
+
     msg = MIMEMultipart("alternative")
     msg["Subject"] = f"[MASAK İstihbarat Raporu] {today_str} — {total_count} Kritik Kayıt Tespit Edildi"
     msg["From"] = SMTP_USER
-    msg["To"] = RECIPIENT_EMAIL
+    msg["To"] = ", ".join(recipients)
     msg.attach(MIMEText(html_content, "html", "utf-8"))
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
         server.login(SMTP_USER, SMTP_PASSWORD)
-        server.sendmail(SMTP_USER, RECIPIENT_EMAIL, msg.as_string())
-    print(f"E-posta başarıyla gönderildi -> {RECIPIENT_EMAIL}")
+        server.sendmail(SMTP_USER, recipients, msg.as_string())
+    print(f"E-posta başarıyla gönderildi -> {', '.join(recipients)}")
 
 
 def main():
