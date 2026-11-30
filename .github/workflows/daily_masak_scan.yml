@@ -2,7 +2,7 @@ name: Gunluk MASAK Medya Taramasi
 
 on:
   schedule:
-    - cron: '0 6 * * *' # Her sabah 09:00 (TSİ / UTC+3)
+    - cron: '47 4 * * *' # TSİ 07:47'de tetiklenir, 08:00-08:50 arası maile düşer
   workflow_dispatch: # İstediğin an manuel test etmek için
 
 permissions:
@@ -28,7 +28,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          RECIPIENT_EMAIL: "ibrahim.aydin2@turkcell.com.tr"
+          RECIPIENT_EMAIL: "ibrahim.aydin2@turkcell.com.tr, ilknur.kayiranak@consultant.turkcell.com.tr, bilal.cetinkaya@turkcell.com.tr"
         run: python masak_monitor.py
 
       - name: Taranan haber hafızasını güncelle
