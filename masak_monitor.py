@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import os
+import re
 import smtplib
 import time
 import urllib.parse
@@ -24,7 +25,7 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 SEEN_FILE = "seen_news.json"
 TR_TZ = timezone(timedelta(hours=3))
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MASAK-Compliance-Monitor/2.0"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MASAK-Compliance-Monitor/2.1"
 }
 
 MODEL_CANDIDATES = [
@@ -41,6 +42,11 @@ TARGET_DOMAINS = [
     "milliyet.com.tr", "sabah.com.tr", "haberturk.com", "ntv.com.tr", "cnnturk.com",
     "trthaber.com", "t24.com.tr", "cumhuriyet.com.tr", "ensonhaber.com", "mynet.com",
     "haberler.com", "ekonomim.com", "bloomberght.com", "odatv.com", "halktv.com.tr"
+]
+
+# Yurt dışı taramasında hariç tutulacak yerli İngilizce yayınlar
+EXCLUDED_FOREIGN_DOMAINS = TARGET_DOMAINS + [
+    "dailysabah.com", "trtworld.com", "hurriyetdailynews.com", "anews.com.tr", "yenisafak.com"
 ]
 
 HIGH_PRIORITY_CODES = {"SK-02", "SK-22", "SK-23", "SK-28", "SK-29", "SK-30", "SK-35", "SK-37", "KONTROL"}
@@ -61,21 +67,20 @@ DOMESTIC_QUERIES = [
 # 2. YURT DIŞI BASIN SORGULARI (Türkiye / Türk Vatandaşı Bağlantılı)
 FOREIGN_QUERIES = [
     '("Turkey" OR "Turkish" OR "Istanbul") AND ("illegal betting" OR "Curacao" OR "money laundering" OR "financial crime" OR "terrorist financing") when:1d',
-    '("Turkey" OR "Turkish" OR "Turkish citizen" OR "Turkish national") AND ("FBI" OR "indicted" OR "fraud" OR "sanctions" OR "extradited" OR "arrested" OR "Interpol") when:1d',
+    '("Turkish citizen" OR "Turkish national" OR "extradited from Turkey" OR "extradited to Turkey" OR "Turkey") AND ("FBI" OR "indicted" OR "fraud" OR "sanctions" OR "arrested" OR "Interpol") when:1d',
     '("Turkish businessman" OR "Turkish company" OR "Turkey-based") AND ("scam" OR "ponzi" OR "smuggling" OR "drug trafficking" OR "frozen assets" OR "investigation") when:1d',
 ]
 
-# 3. SOSYAL MEDYA & ÇEVRİM İÇİ PLATFORM SORGULARI (Son 24 Saat Yüksek Etkileşimli Paylaşımlar)
+# 3. SOSYAL MEDYA & ÇEVRİM İÇİ PLATFORM SORGULARI (Bireysel alışveriş şikayetlerinden arındırılmış)
 SOCIAL_GOOGLE_QUERIES = [
     '(site:x.com OR site:twitter.com OR site:instagram.com OR site:tiktok.com) ("yasa dışı bahis" OR "IBAN kiralama" OR "hesap kiralama" OR "POS tefeciliği" OR "sazan sarmalı" OR "ponzi" OR "kara para") when:1d',
     '(site:x.com OR site:twitter.com OR site:instagram.com OR site:tiktok.com) ("IŞİD listesi" OR "terör listesi" OR "haksız oturum" OR "sahte ikamet" OR "kaçak göçmen listesi" OR "arananlar listesi" OR "kırmızı bülten") when:1d',
-    '(site:youtube.com OR site:linkedin.com OR site:reddit.com) ("MASAK" OR "kara para" OR "yasa dışı bahis" OR "dolandırıcılık operasyonu" OR "saadet zinciri" OR "kripto vurgunu") when:1d',
-    '(site:sikayetvar.com OR site:eksisozluk.com) ("hesabım kiralandı" OR "yasa dışı bahis" OR "POS tefeciliği" OR "dolandırıcılık" OR "izinsiz işlem" OR "kara para" OR "saadet zinciri") when:1d',
+    '(site:youtube.com OR site:linkedin.com OR site:reddit.com) ("MASAK raporu" OR "kara para operasyonu" OR "yasa dışı bahis operasyonu" OR "saadet zinciri vurgunu" OR "kripto vurgunu") when:1d',
+    '(site:sikayetvar.com OR site:eksisozluk.com) ("yasa dışı bahis" OR "hesap kiralama" OR "IBAN kiralama" OR "hesabım kiralandı" OR "POS tefeciliği" OR "MASAK bloke" OR "saadet zinciri" OR "ponzi") when:1d',
 ]
 
 REDDIT_SEARCH_TERMS = [
     "yasa dışı bahis",
-    "dolandırıcılık",
     "MASAK",
     "kara para",
     "hesap kiralama",
@@ -124,19 +129,39 @@ SK-38: Müstehcenlik
 """
 
 
+def clean_title(text):
+    if not text:
+        return ""
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def domain_matches(url_str, domain_list):
+    if not url_str:
+        return False
+    host = urllib.parse.urlparse(url_str).netloc.lower()
+    if not host:
+        host = url_str.lower()
+    return any(host == d or host.endswith("." + d) for d in domain_list)
+
+
 def load_seen():
     if os.path.exists(SEEN_FILE):
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
             data.setdefault("urls", [])
-            data.setdefault("official_ids", [])
+            # Eski hatalı boş Kanada kayıtlarını (ca__) otomatik temizle
+            data["official_ids"] = [
+                x for x in data.get("official_ids", []) if not x.startswith("ca__")
+            ]
             return data
     return {"urls": [], "official_ids": [], "last_run": ""}
 
 
 def save_seen(seen_data):
-    seen_data["urls"] = seen_data["urls"][-2500:]
-    seen_data["official_ids"] = list(dict.fromkeys(seen_data["official_ids"]))[-40000:]
+    seen_data["urls"] = list(dict.fromkeys(seen_data["urls"]))[-3000:]
+    seen_data["official_ids"] = list(dict.fromkeys(seen_data["official_ids"]))[-60000:]
     seen_data["last_run"] = datetime.now(TR_TZ).strftime("%Y-%m-%d %H:%M:%S")
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(seen_data, f, ensure_ascii=False, indent=2)
@@ -154,13 +179,13 @@ def fetch_domestic_news(seen_urls):
 
         for entry in feed.entries:
             source_href = getattr(entry, "source", {}).get("href", "").lower()
-            source_title = getattr(entry, "source", {}).get("title", "Ulusal Basın")
+            source_title = clean_title(getattr(entry, "source", {}).get("title", "Ulusal Basın"))
             link = entry.get("link", "")
-            title = entry.get("title", "")
+            title = clean_title(entry.get("title", ""))
 
-            if not any(domain in source_href for domain in TARGET_DOMAINS):
+            if not domain_matches(source_href, TARGET_DOMAINS):
                 continue
-            if link in seen_in_run:
+            if link in seen_in_run or not title:
                 continue
 
             seen_in_run.add(link)
@@ -188,14 +213,13 @@ def fetch_foreign_news(seen_urls):
 
         for entry in feed.entries:
             source_href = getattr(entry, "source", {}).get("href", "").lower()
-            source_title = getattr(entry, "source", {}).get("title", "Foreign Media")
+            source_title = clean_title(getattr(entry, "source", {}).get("title", "Foreign Media"))
             link = entry.get("link", "")
-            title = entry.get("title", "")
+            title = clean_title(entry.get("title", ""))
 
-            # Yerel Türk sitelerinin İngilizce servislerini eleyip yabancı kaynaklara odaklan
-            if any(domain in source_href for domain in TARGET_DOMAINS):
+            if domain_matches(source_href, EXCLUDED_FOREIGN_DOMAINS):
                 continue
-            if link in seen_in_run:
+            if link in seen_in_run or not title:
                 continue
 
             seen_in_run.add(link)
@@ -216,18 +240,17 @@ def fetch_social_media(seen_urls):
     candidates = []
     seen_in_run = set(seen_urls)
 
-    # A) Google son 24 saat indeksi (X/Twitter, Instagram, TikTok, YouTube, LinkedIn, Şikayetvar, Ekşi)
     for query in SOCIAL_GOOGLE_QUERIES:
         encoded_q = urllib.parse.quote(query)
         rss_url = f"https://news.google.com/rss/search?q={encoded_q}&hl=tr&gl=TR&ceid=TR:tr"
         feed = feedparser.parse(rss_url)
 
         for entry in feed.entries:
-            source_title = getattr(entry, "source", {}).get("title", "Sosyal Medya / Platform")
+            source_title = clean_title(getattr(entry, "source", {}).get("title", "Sosyal Medya"))
             link = entry.get("link", "")
-            title = entry.get("title", "")
+            title = clean_title(entry.get("title", ""))
 
-            if link in seen_in_run:
+            if link in seen_in_run or not title:
                 continue
 
             seen_in_run.add(link)
@@ -236,27 +259,26 @@ def fetch_social_media(seen_urls):
                 "source": source_title,
                 "title": title,
                 "link": link,
-                "extra": "Son 24s Öne Çıkan Paylaşım"
+                "extra": "Son 24s Öne Çıkan"
             })
         time.sleep(0.8)
 
-    # B) Reddit Doğrudan Top 24s API (En yüksek etkileşim alanlar)
     for term in REDDIT_SEARCH_TERMS:
         try:
             q = urllib.parse.quote(term)
-            url = f"https://www.reddit.com/search.json?q={q}&sort=top&t=day&limit=10"
+            url = f"https://www.reddit.com/search.json?q={q}&sort=top&t=day&limit=8"
             resp = requests.get(url, headers=HTTP_HEADERS, timeout=12)
             if resp.status_code == 200:
                 posts = resp.json().get("data", {}).get("children", [])
                 for p in posts:
                     d = p.get("data", {})
                     permalink = f"https://www.reddit.com{d.get('permalink', '')}"
-                    if permalink in seen_in_run:
+                    title = clean_title(d.get("title", ""))
+                    if permalink in seen_in_run or not title:
                         continue
                     score = d.get("score", 0)
                     comments = d.get("num_comments", 0)
                     subreddit = d.get("subreddit_name_prefixed", "r/reddit")
-                    title = d.get("title", "")
                     seen_in_run.add(permalink)
                     candidates.append({
                         "channel": "social",
@@ -276,8 +298,9 @@ def fetch_social_media(seen_urls):
 def fetch_official_lists(seen_official_ids, seen_urls):
     is_baseline_run = len(seen_official_ids) == 0
     known_ids = set(seen_official_ids)
-    new_ids_collected = []
+    has_ca_v2 = any(x.startswith("cav2_") for x in known_ids)
     updates = []
+    web_official_candidates = []
 
     def is_tr_related(text):
         t = text.lower()
@@ -293,16 +316,17 @@ def fetch_official_lists(seen_official_ids, seen_urls):
             if r.status_code == 200:
                 for item in r.json().get("items", []):
                     uid = f"fbi_{item.get('uid', '')}"
-                    new_ids_collected.append(uid)
+                    title = (item.get("title") or "").strip()
+                    if not title:
+                        continue
                     if uid not in known_ids:
                         known_ids.add(uid)
-                        title = item.get("title", "Bilinmiyor")
                         subjects = ", ".join(item.get("subjects") or ["Aranan Şahıs"])
                         desc = (item.get("description") or "")[:180]
                         if not is_baseline_run or is_tr_related(f"{title} {desc} {subjects}"):
                             updates.append({
                                 "agency": "FBI Wanted",
-                                "status": "YENİ KAYIT" if not is_baseline_run else "MEVCUT TR BAĞLANTILI",
+                                "status": "YENİ KAYIT" if not is_baseline_run else "AKTİF TR BAĞLANTILI",
                                 "entity": title,
                                 "detail": f"Kategori: {subjects} — {desc}",
                                 "link": item.get("url", "https://www.fbi.gov/wanted"),
@@ -323,10 +347,11 @@ def fetch_official_lists(seen_official_ids, seen_urls):
                 notices = r.json().get("_embedded", {}).get("notices", [])
                 for n in notices:
                     eid = f"interpol_{n.get('entity_id', '')}"
-                    new_ids_collected.append(eid)
+                    name = f"{n.get('forename') or ''} {n.get('name') or ''}".strip()
+                    if not name:
+                        continue
                     if eid not in known_ids:
                         known_ids.add(eid)
-                        name = f"{n.get('forename', '')} {n.get('name', '')}".strip()
                         dob = n.get("date_of_birth", "")
                         nat = ", ".join(n.get("nationalities") or [])
                         notice_link = n.get("_links", {}).get("self", {}).get("href", "https://www.interpol.int/How-we-work/Notices/Red-Notices/View-Red-Notices")
@@ -334,7 +359,7 @@ def fetch_official_lists(seen_official_ids, seen_urls):
                             updates.append({
                                 "agency": label,
                                 "status": "YENİ BÜLTEN" if not is_baseline_run else "AKTİF KAYIT",
-                                "entity": name or "İsimsiz Kayıt",
+                                "entity": name,
                                 "detail": f"Uyruk: {nat} | Doğum: {dob}",
                                 "link": notice_link,
                             })
@@ -348,18 +373,19 @@ def fetch_official_lists(seen_official_ids, seen_urls):
             root = ET.fromstring(r.content)
             for tag in ["INDIVIDUAL", "ENTITY"]:
                 for node in root.findall(f".//{tag}"):
-                    dataid = node.findtext("DATAID", "")
-                    last_upd = node.findtext("LAST_DAY_UPDATED", "")
+                    dataid = (node.findtext("DATAID") or "").strip()
+                    last_upd = (node.findtext("LAST_DAY_UPDATED") or "").strip()
                     uid = f"un_{dataid}_{last_upd}"
-                    new_ids_collected.append(uid)
+                    first = (node.findtext("FIRST_NAME") or "").strip()
+                    second = (node.findtext("SECOND_NAME") or "").strip()
+                    third = (node.findtext("THIRD_NAME") or "").strip()
+                    full_name = " ".join(x for x in [first, second, third] if x).strip()
+                    if not full_name:
+                        continue
                     if uid not in known_ids:
                         known_ids.add(uid)
-                        first = node.findtext("FIRST_NAME", "")
-                        second = node.findtext("SECOND_NAME", "")
-                        third = node.findtext("THIRD_NAME", "")
-                        full_name = " ".join(x for x in [first, second, third] if x).strip()
-                        list_type = node.findtext("UN_LIST_TYPE", "BM Yaptırım Listesi")
-                        comments = (node.findtext("COMMENTS1") or "")[:180]
+                        list_type = (node.findtext("UN_LIST_TYPE") or "BM Yaptırım Listesi").strip()
+                        comments = (node.findtext("COMMENTS1") or "").strip()[:180]
                         if not is_baseline_run or is_tr_related(f"{full_name} {comments}"):
                             updates.append({
                                 "agency": "BM (UN) Yaptırım Listesi",
@@ -376,28 +402,29 @@ def fetch_official_lists(seen_official_ids, seen_urls):
         r = requests.get("https://www.treasury.gov/ofac/downloads/sdn.csv", headers=HTTP_HEADERS, timeout=20)
         if r.status_code == 200:
             reader = csv.reader(io.StringIO(r.text))
+            ofac_new = []
             for row in reader:
                 if len(row) < 4:
                     continue
                 ent_num = row[0].strip()
-                if not ent_num.isdigit():
+                sdn_name = row[1].strip()
+                if not ent_num.isdigit() or not sdn_name:
                     continue
                 uid = f"ofac_{ent_num}"
-                new_ids_collected.append(uid)
                 if uid not in known_ids:
                     known_ids.add(uid)
-                    sdn_name = row[1].strip()
                     sdn_type = row[2].strip()
                     program = row[3].strip()
                     remarks = row[11].strip()[:180] if len(row) > 11 else ""
                     if not is_baseline_run or is_tr_related(f"{sdn_name} {program} {remarks}"):
-                        updates.append({
+                        ofac_new.append({
                             "agency": "OFAC SDN Yaptırım Listesi",
                             "status": "YENİ EKLENDİ" if not is_baseline_run else "AKTİF TR BAĞLANTILI",
                             "entity": sdn_name,
                             "detail": f"Tür: {sdn_type} | Program: {program} — {remarks}",
                             "link": "https://sanctionssearch.ofac.treas.gov/",
                         })
+            updates.extend(ofac_new[:20])
     except Exception as e:
         print(f"OFAC CSV uyarısı: {e}")
 
@@ -406,20 +433,22 @@ def fetch_official_lists(seen_official_ids, seen_urls):
         feed = feedparser.parse("https://www.gov.uk/government/publications/the-uk-sanctions-list.atom")
         for entry in feed.entries[:25]:
             eid = f"uk_{entry.get('id', entry.get('link', ''))}"
-            new_ids_collected.append(eid)
+            title = clean_title(entry.get("title", ""))
+            if not title:
+                continue
             if eid not in known_ids:
                 known_ids.add(eid)
                 updates.append({
                     "agency": "UK Sanctions List (GOV.UK)",
                     "status": "LİSTE GÜNCELLEMESİ",
-                    "entity": entry.get("title", "UK Yaptırım Güncellemesi"),
-                    "detail": (entry.get("summary") or "")[:180],
+                    "entity": title,
+                    "detail": clean_title(entry.get("summary", ""))[:180],
                     "link": entry.get("link", "https://www.gov.uk/government/publications/the-uk-sanctions-list"),
                 })
     except Exception as e:
         print(f"UK Sanctions uyarısı: {e}")
 
-    # 6) Kanada Sanctions Listesi (SEMA XML)
+    # 6) Kanada Sanctions Listesi (SEMA XML — Düzeltilmiş Etiket Okuyucu)
     try:
         r = requests.get(
             "https://www.international.gc.ca/world-monde/assets/office_docs/international_relations-relations_internationales/sanctions/sema-lmes.xml",
@@ -428,62 +457,76 @@ def fetch_official_lists(seen_official_ids, seen_urls):
         )
         if r.status_code == 200:
             root = ET.fromstring(r.content)
-            for idx, rec in enumerate(root.findall(".//record")):
-                country = rec.findtext("Country", "")
-                given = rec.findtext("GivenName", "")
-                last = rec.findtext("LastName", "")
-                entity_name = rec.findtext("Entity", "")
+            ca_new = []
+            for rec in root.iter():
+                if rec.tag.split("}")[-1].lower() != "record":
+                    continue
+                child_map = {
+                    child.tag.split("}")[-1].lower(): (child.text or "").strip()
+                    for child in rec
+                }
+                country = child_map.get("country", "")
+                given = child_map.get("givenname", "")
+                last = child_map.get("lastname", "")
+                entity_name = (
+                    child_map.get("entity")
+                    or child_map.get("entityorship")
+                    or child_map.get("ship")
+                    or ""
+                )
                 full_name = entity_name or f"{given} {last}".strip()
-                item_no = rec.findtext("Item", str(idx))
-                uid = f"ca_{country}_{item_no}_{full_name[:30]}"
-                new_ids_collected.append(uid)
+                if not full_name:
+                    continue
+                schedule = child_map.get("schedule", "")
+                item_no = child_map.get("item", "")
+                uid = f"cav2_{country}_{schedule}_{item_no}_{full_name[:40]}"
                 if uid not in known_ids:
                     known_ids.add(uid)
-                    if not is_baseline_run or is_tr_related(f"{country} {full_name}"):
-                        updates.append({
+                    if has_ca_v2 or is_tr_related(f"{country} {full_name}"):
+                        ca_new.append({
                             "agency": "Canada Sanctions List",
-                            "status": "YENİ EKLENDİ" if not is_baseline_run else "AKTİF TR BAĞLANTILI",
+                            "status": "YENİ EKLENDİ" if has_ca_v2 else "AKTİF TR BAĞLANTILI",
                             "entity": full_name,
-                            "detail": f"Ülke/Rejim: {country}",
+                            "detail": f"Ülke/Rejim: {country or 'Belirtilmemiş'} | Program: {schedule or '-'}",
                             "link": "https://www.international.gc.ca/world-monde/international_relations-relations_internationales/sanctions/consolidated-consolide.aspx",
                         })
+            updates.extend(ca_new[:15])
     except Exception as e:
         print(f"Canada XML uyarısı: {e}")
 
-    # 7) T.C. İçişleri Terör Arananlar, NCA (UK) Most Wanted ve AB Yaptırım Duyuruları
+    # 7) T.C. İçişleri, NCA ve AB Yaptırım Basın Duyuruları (AI Doğrulamasına Gidecek)
     official_web_queries = [
-        ("T.C. İçişleri Terör Arananlar", '(site:terorarananlar.pol.tr OR site:icisleri.gov.tr) ("terör arananlar" OR "kırmızı kategori" OR "gri kategori" OR "malvarlığı dondurma") when:7d'),
+        ("T.C. İçişleri Terör Arananlar", '(site:terorarananlar.pol.tr OR site:icisleri.gov.tr) ("terör arananlar" OR "kırmızı kategori" OR "gri kategori" OR "turuncu kategori" OR "malvarlığı dondurma") when:7d'),
         ("NCA (UK) Most Wanted", 'site:nationalcrimeagency.gov.uk ("most wanted" OR "arrested" OR "extradited" OR "Turkey") when:7d'),
-        ("EU Financial Sanctions", '(site:finance.ec.europa.eu OR site:consilium.europa.eu) ("sanctions" OR "restrictive measures" OR "consolidated list") when:7d'),
+        ("EU Financial Sanctions", 'site:consilium.europa.eu/en/press/press-releases ("sanctions" OR "restrictive measures") ("listings" OR "individuals" OR "entities") when:7d'),
     ]
     for agency_name, oq in official_web_queries:
         try:
             encoded_q = urllib.parse.quote(oq)
             feed = feedparser.parse(f"https://news.google.com/rss/search?q={encoded_q}&hl=en&gl=US&ceid=US:en")
-            for entry in feed.entries[:10]:
+            for entry in feed.entries[:8]:
                 link = entry.get("link", "")
+                title = clean_title(entry.get("title", ""))
                 oid = f"web_off_{link}"
-                new_ids_collected.append(oid)
-                if oid not in known_ids and link not in seen_urls:
+                if oid not in known_ids and link not in seen_urls and title:
                     known_ids.add(oid)
-                    updates.append({
-                        "agency": agency_name,
-                        "status": "RESMİ DUYURU / LİSTE",
-                        "entity": entry.get("title", ""),
-                        "detail": "Resmi kurum kaynaklı güncel duyuru/liste güncellemesi",
+                    web_official_candidates.append({
+                        "channel": "official_web",
+                        "source": agency_name,
+                        "title": title,
                         "link": link,
+                        "extra": "Resmi Kurum Duyurusu",
                     })
         except Exception as e:
             print(f"{agency_name} web tarama uyarısı: {e}")
 
-    # İlk çalıştırmada mailin binlerce satırla taşmasını önlemek için en fazla 15 örnek özet göster
     if is_baseline_run and len(updates) > 15:
         updates = updates[:15]
 
-    return updates, list(known_ids)
+    return updates, web_official_candidates, list(known_ids)
 
 
-# --- GEMINI AI ANALİZ KATMANI ---
+# --- GEMINI AI ANALİZ VE TEKİLLEŞTİRME KATMANI ---
 def call_gemini_with_fallback(client, prompt, preferred_model=None):
     models_to_try = [preferred_model] if preferred_model else MODEL_CANDIDATES
     for model_name in models_to_try:
@@ -493,7 +536,7 @@ def call_gemini_with_fallback(client, prompt, preferred_model=None):
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    temperature=0.1,
+                    temperature=0.0,
                 ),
             )
             return response.text, model_name
@@ -502,12 +545,57 @@ def call_gemini_with_fallback(client, prompt, preferred_model=None):
     return None, None
 
 
+def deduplicate_findings(results, client, working_model):
+    if len(results) <= 1:
+        return results
+
+    for idx, r in enumerate(results, start=201):
+        r["_dedup_id"] = f"KAYIT_{idx}"
+
+    summary_lines = "\n".join(
+        [
+            f"[{r['_dedup_id']}] Kanal: {r['channel']} | Kod: {r['sk_code']} | Şahıs/Kurum: {r['entities']} | Başlık: {r['title']} | Özet: {r['reason']}"
+            for r in results
+        ]
+    )
+
+    prompt = f"""
+Aşağıda günlük MASAK uyum raporuna girmek üzere seçilmiş kayıtlar yer alıyor.
+Görevlerin:
+1. AYNI OLAYI / OPERASYONU / SORUŞTURMAYI anlatan mükerrer kayıtlar varsa (örneğin hem ulusal basında hem X/YouTube/Instagram'da geçen aynı operasyon veya aynı şahsın aynı MASAK dosyası) SADECE EN KAPSAMLI 1 TANESİNİ tut (öncelikle 'domestic' kanalındakini veya açık şahıs/şirket ismi içerenini tercih et), diğer tekrarları çıkar.
+2. Gözden kaçmış sıradan bireysel tüketici şikayetlerini (yanlış ürün/tesbih/testere teslimatı, Apple/operatör abonelik kesintisi, bireysel kart şifresi çaldırma yakınmaları), kanıtsız taraftar polemiklerini, somut şüpheli adı içermeyen genel bilgi/Shorts videolarını ve Türkiye/Türk vatandaşı ile hiçbir bağı olmayan yabancı haberleri çıkar.
+
+KAYITLAR:
+{summary_lines}
+
+Sadece raporda KALMASI GEREKEN kayıtların kodlarını aşağıdaki JSON formatında döndür:
+{{
+  "keep_ids": ["KAYIT_201", "KAYIT_205"]
+}}
+"""
+    raw_text, _ = call_gemini_with_fallback(client, prompt, working_model)
+    if not raw_text:
+        return results
+
+    try:
+        parsed = json.loads(raw_text)
+        keep_set = {str(x).strip().strip("[]") for x in parsed.get("keep_ids", [])}
+        if keep_set:
+            filtered = [r for r in results if r["_dedup_id"] in keep_set]
+            return filtered
+    except Exception as e:
+        print(f"Tekilleştirme parse uyarısı: {e}")
+
+    return results
+
+
 def analyze_all_items(all_items):
     if not all_items:
         return []
 
-    for idx, item in enumerate(all_items, start=1):
-        item["id"] = idx
+    # 1001'den başlayan metin kodları kullanarak AI'ın 1,2,3 diye sıra kaydırmasını engelle
+    for idx, item in enumerate(all_items, start=1001):
+        item["item_code"] = f"KOD_{idx}"
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     results = []
@@ -518,20 +606,23 @@ def analyze_all_items(all_items):
         batch = all_items[i:i + batch_size]
         items_text = "\n".join(
             [
-                f"[{c['id']}] Kanal: {c['channel']} | Kaynak: {c['source']} | Not: {c['extra']} | Başlık: {c['title']}"
+                f"[{c['item_code']}] Kanal: {c['channel']} | Kaynak: {c['source']} | Not: {c['extra']} | Başlık: {c['title']}"
                 for c in batch
             ]
         )
 
         prompt = f"""
 Sen bir Ödeme ve Elektronik Para Kuruluşunda (Paycell) çalışan kıdemli MASAK Uyum (Compliance) Uzmanısın.
-Aşağıdaki ulusal haber, yurt dışı haber ve sosyal medya paylaşımlarını incele. Amacımız müşteri kabul (KYC), yaptırım taraması ve şüpheli işlem (ŞİB) süreçlerinde risk teşkil eden; hakkında operasyon, gözaltı, tutuklama, soruşturma, yaptırım, arananlar listesi, sızdırılmış/ifşa edilmiş suç listeleri (ör. terör/IŞİD listesi, sahte ikamet/haksız oturum listesi, yasa dışı bahis/Curaçao ağları, hesap kiralama) veya ciddi mali suç iddiası bulunan GERÇEK/TÜZEL kişileri ve ağları tespit etmektir.
+Aşağıdaki ulusal haber, yurt dışı haber, sosyal medya ve resmi duyuru kayıtlarını incele. Amacımız müşteri kabul (KYC), yaptırım taraması ve şüpheli işlem (ŞİB) süreçlerinde risk teşkil eden; hakkında adli operasyon, gözaltı, tutuklama, soruşturma, MASAK raporu, malvarlığı dondurma, yaptırım, arananlar listesi, sızdırılan suç/terör/sahte ikamet listeleri, yasa dışı bahis/POS tefeciliği/hesap kiralama şebekesi bulunan GERÇEK veya TÜZEL kişileri tespit etmektir.
 
-ELEME KURALLARI:
-- Siyasi polemikler, genel ekonomik yorumlar, spor/magazin dedikoduları veya somut suç/risk vakası içermeyen genel paylaşımları KESİNLİKLE ELE.
-- Aynı olayı anlatan birden fazla kayıt varsa sadece en kapsamlı olan 1 tanesini seç.
-- Yabancı dildeki (İngilizce vb.) haber ve paylaşımların özetini (reason) ve gerekirse başlık açıklamasını TÜRKÇE yaz.
-- Sosyal medya paylaşımlarında (channel: social) özellikle yüksek etkileşimli ifşa, liste paylaşımı, dolandırıcılık/bahis/hesap kiralama şikayet ve ihbarlarını yakala.
+KESİN ELEME KURALLARI:
+- Siyasi polemikler, genel ekonomik analizler, rutin AB/kurum toplantı gündemleri ('Adoption of the agenda', 'Summit Declaration' vb.), spor/taraftar atışmaları ve magazin haberlerini KESİNLİKLE ELE.
+- Şikayetvar veya sosyal medyadaki bireysel tüketici/alışveriş/fatura şikayetlerini (yanlış ürün/tesbih/cihaz gönderimi, Apple/operatör fatura kesintisi, kargo sorunu, bireysel kart/şifre çaldırma yakınmaları) KESİNLİKLE ELE.
+- Somut bir şahıs, şirket, uygulama veya operasyon adı içermeyen genel bilgilendirici videoları ('Saadet zinciri nasıl çöker?' vb.) KESİNLİKLE ELE.
+- Yurt dışı basın (channel: foreign) kayıtlarında olayın Türkiye, Türk vatandaşı veya Türkiye bağlantılı bir kişi/kurumla DOĞRUDAN bağı yoksa KESİNLİKLE ELE.
+- Aynı olayı anlatan birden fazla kayıt varsa sadece en kapsamlı 1 tanesini seç.
+- Yabancı dildeki kayıtların özetini (reason) TÜRKÇE yaz.
+- ÇOK ÖNEMLİ: Seçtiğin her kaydın başındaki [KOD_XXXX] değerini "item_code" alanına BİREBİR KOPYALA. Asla kendi kendine yeniden numaralandırma yapma!
 
 MASAK KATEGORİLERİ:
 {MASAK_CATEGORIES_TEXT}
@@ -542,11 +633,11 @@ MASAK KATEGORİLERİ:
 Çıktıyı SADECE aşağıdaki JSON formatında bir liste olarak döndür:
 [
   {{
-    "id": 1,
+    "item_code": "KOD_1014",
     "sk_code": "SK-22",
     "sk_name": "Yasa dışı bahis ve kumar oynatma/oynanmasına aracılık etme",
-    "entities": "Geçen şüpheli şahıs, şirket veya liste adı (açık isim yoksa 'Detay incelenmeli' yaz)",
-    "reason": "1 cümlelik Türkçe uyum riski özeti"
+    "entities": "Haberde geçen şüpheli şahıs, şirket veya uygulama adı (başlıkta açık isim yoksa 'Başlıkta isim belirtilmemiş - Detay incelenmeli' yaz)",
+    "reason": "Seçilen başlıkla birebir örtüşen 1 cümlelik Türkçe uyum riski özeti"
   }}
 ]
 Eğer riskli kayıt yoksa boş liste [] döndür.
@@ -555,26 +646,28 @@ Eğer riskli kayıt yoksa boş liste [] döndür.
 
         if raw_text is None:
             for orig in batch:
-                results.append({
-                    "channel": orig["channel"],
-                    "sk_code": "KONTROL",
-                    "sk_name": "Anahtar Kelime Eşleşmesi",
-                    "entities": "Detay incelenmeli",
-                    "reason": orig["extra"] or "Doğrudan kelime eşleşmesi",
-                    "source": orig["source"],
-                    "title": orig["title"],
-                    "link": orig["link"],
-                    "extra": orig["extra"],
-                    "is_high_priority": True,
-                })
+                if orig["channel"] == "domestic":
+                    results.append({
+                        "channel": orig["channel"],
+                        "sk_code": "KONTROL",
+                        "sk_name": "Anahtar Kelime Eşleşmesi",
+                        "entities": "Detay incelenmeli",
+                        "reason": "AI yanıt vermediği için doğrudan kelime eşleşmesiyle eklendi.",
+                        "source": orig["source"],
+                        "title": orig["title"],
+                        "link": orig["link"],
+                        "extra": orig["extra"],
+                        "is_high_priority": True,
+                    })
             continue
 
         working_model = used_model
         try:
             parsed = json.loads(raw_text)
-            id_map = {c["id"]: c for c in batch}
+            code_map = {c["item_code"]: c for c in batch}
             for item in parsed:
-                orig = id_map.get(item.get("id"))
+                raw_code = str(item.get("item_code", "")).strip().strip("[]")
+                orig = code_map.get(raw_code)
                 if orig:
                     item["channel"] = orig["channel"]
                     item["source"] = orig["source"]
@@ -586,6 +679,8 @@ Eğer riskli kayıt yoksa boş liste [] döndür.
         except Exception as e:
             print(f"JSON parse hatası: {e}")
 
+    # Tüm kanallar arası mükerrer olayları ve sızan gürültüyü tekilleştir
+    results = deduplicate_findings(results, client, working_model)
     return results
 
 
@@ -663,7 +758,7 @@ def build_email_html(findings, official_updates, stats):
             """
         official_html = f"""
         <h3 style="color:#4a148c; border-bottom:2px solid #4a148c; padding-bottom:5px; margin-top:25px;">
-            Resmi Kurum Arananlar & Yaptırım Listeleri ({len(official_updates)} Güncelleme)
+            2. Resmi Kurum Arananlar & Yaptırım Listeleri ({len(official_updates)} Güncelleme)
         </h3>
         <table style="border-collapse:collapse; width:100%; font-size:13px; margin-bottom:20px;">
             <thead>
@@ -698,7 +793,7 @@ def build_email_html(findings, official_updates, stats):
             Yurt Dışı Basın Adayı: <strong>{stats['foreign']}</strong> |
             Sosyal Medya/Platform: <strong>{stats['social']}</strong> |
             Resmi Liste Güncellemesi: <strong>{len(official_updates)}</strong> |
-            Toplam Raporlanan Risk: <strong>{len(findings) + len(official_updates)}</strong>
+            Net Raporlanan Risk: <strong>{len(findings) + len(official_updates)}</strong>
         </div>
         {body_sections}
         <hr style="margin-top:30px; border:none; border-top:1px solid #eee;">
@@ -733,24 +828,42 @@ def main():
     domestic = fetch_domestic_news(seen_urls)
     foreign = fetch_foreign_news(seen_urls)
     social = fetch_social_media(seen_urls)
-    official_updates, updated_official_ids = fetch_official_lists(seen_data["official_ids"], seen_urls)
+    official_updates, web_official_candidates, updated_official_ids = fetch_official_lists(
+        seen_data["official_ids"], seen_urls
+    )
 
-    all_candidates = domestic + foreign + social
+    all_candidates = domestic + foreign + social + web_official_candidates
     stats = {
         "domestic": len(domestic),
         "foreign": len(foreign),
         "social": len(social),
     }
-    print(f"Tarama tamamlandı -> Ulusal: {len(domestic)}, Yurt Dışı: {len(foreign)}, Sosyal Medya: {len(social)}, Resmi Liste: {len(official_updates)}")
 
-    findings = analyze_all_items(all_candidates)
-    total_reported = len(findings) + len(official_updates)
+    all_findings = analyze_all_items(all_candidates)
 
-    html = build_email_html(findings, official_updates, stats)
+    # AI onayından geçen resmi web duyurularını Resmi Listeler tablosuna aktar
+    news_findings = []
+    for f in all_findings:
+        if f["channel"] == "official_web":
+            official_updates.append({
+                "agency": f["source"],
+                "status": "RESMİ DUYURU / LİSTE",
+                "entity": f["entities"] if "Detay incelenmeli" not in f["entities"] else f["title"],
+                "detail": f["reason"],
+                "link": f["link"],
+            })
+        else:
+            news_findings.append(f)
+
+    total_reported = len(news_findings) + len(official_updates)
+    print(
+        f"Rapor özeti -> Haber/Sosyal: {len(news_findings)}, Resmi Liste: {len(official_updates)}"
+    )
+
+    html = build_email_html(news_findings, official_updates, stats)
     send_email(html, total_reported)
 
-    seen_data["urls"].extend([c["link"] for c in all_candidates])
-    seen_data["urls"].extend([u["link"] for u in official_updates if u.get("link")])
+    seen_data["urls"].extend([c["link"] for c in all_candidates if c.get("link")])
     seen_data["official_ids"] = updated_official_ids
     save_seen(seen_data)
 
