@@ -22,16 +22,20 @@ SMTP_USER = os.environ["SMTP_USER"]
 SMTP_PASSWORD = os.environ["SMTP_PASSWORD"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
+# GitHub'dan manuel "Run workflow" ile tetiklendiyse bugünün haberlerini baştan tarar
+IS_MANUAL_RUN = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
 SEEN_FILE = "seen_news.json"
 TR_TZ = timezone(timedelta(hours=3))
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MASAK-Compliance-Monitor/3.0"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MASAK-Compliance-Monitor/3.1"
 }
 
 MODEL_CANDIDATES = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-flash-latest",
+    "gemini-3-flash-preview",
     "gemini-2.0-flash",
 ]
 
@@ -43,7 +47,6 @@ TARGET_DOMAINS = [
     "haberler.com", "ekonomim.com", "bloomberght.com", "odatv.com", "halktv.com.tr"
 ]
 
-# Yurt dışı taramasında hariç tutulacak yerli İngilizce yayınlar
 EXCLUDED_FOREIGN_DOMAINS = TARGET_DOMAINS + [
     "dailysabah.com", "trtworld.com", "hurriyetdailynews.com",
     "anews.com.tr", "yenisafak.com", "turkiyetoday.com", "ssbulten.com.tr"
@@ -51,7 +54,6 @@ EXCLUDED_FOREIGN_DOMAINS = TARGET_DOMAINS + [
 
 HIGH_PRIORITY_CODES = {"SK-02", "SK-22", "SK-23", "SK-28", "SK-29", "SK-30", "SK-35", "SK-37"}
 
-# Sosyal medyada daha AI'ya gitmeden elenecek alakasız kalıplar
 JUNK_PATTERNS = [
     "kredi kartı aidat", "otomatik paket", "kaba tutum", "numara kime ait",
     "şikayetleri -", "reel by ", "dask poliçe", "tv+ ve superonline",
@@ -71,14 +73,14 @@ DOMESTIC_QUERIES = [
     '("organize suç örgütü" OR "şantaj çetesi" OR "yağma çetesi" OR "dernek yolsuzluğu" OR "izinsiz yardım toplama" OR "sahte bağış") when:1d',
 ]
 
-# 2. YURT DIŞI BASIN SORGULARI (Siyasi F-35/S-400 ve kelime benzerliklerinden arındırılmış)
+# 2. YURT DIŞI BASIN SORGULARI
 FOREIGN_QUERIES = [
     '("Türkiye" OR "Turkish" OR "Istanbul" OR "Turkey") AND ("illegal betting" OR "Curacao" OR "money laundering" OR "terrorist financing" OR "sanctions evasion") -F-35 -S-400 -"Turkey Hill" -thanksgiving when:1d',
     '("Turkish citizen" OR "Turkish national" OR "Turkish man" OR "Turkish woman" OR "extradited from Turkey" OR "detained in Istanbul") AND ("FBI" OR "indicted" OR "fraud" OR "sanctions" OR "arrested" OR "Interpol" OR "drug") -F-35 -S-400 -"Turkey Hill" when:1d',
     '("Turkish businessman" OR "Turkish company" OR "Turkey-based") AND ("scam" OR "ponzi" OR "smuggling" OR "drug trafficking" OR "frozen assets" OR "OFAC") -F-35 -S-400 when:1d',
 ]
 
-# 3. SOSYAL MEDYA SORGULARI (Sadece MASAK / Finansal Suç Odaklı)
+# 3. SOSYAL MEDYA SORGULARI
 SOCIAL_GOOGLE_QUERIES = [
     '(site:x.com OR site:twitter.com OR site:instagram.com OR site:tiktok.com) ("yasa dışı bahis" OR "IBAN kiralama" OR "hesap kiralama" OR "POS tefeciliği" OR "sazan sarmalı" OR "ponzi" OR "kara para operasyonu") when:1d',
     '(site:x.com OR site:twitter.com OR site:instagram.com OR site:tiktok.com) ("IŞİD listesi" OR "terör listesi" OR "haksız oturum" OR "sahte ikamet" OR "kaçak göçmen listesi" OR "kırmızı bülten") when:1d',
@@ -158,7 +160,6 @@ def domain_matches(url_str, domain_list):
 
 
 def pre_deduplicate_candidates(items):
-    """Aynı haberi paylaşan onlarca hesabı ve bariz çöp başlıkları AI öncesi temizler."""
     unique_items = []
     seen_word_sets = []
 
@@ -486,7 +487,7 @@ def fetch_official_lists(seen_official_ids, seen_urls):
     except Exception as e:
         print(f"UK Sanctions uyarısı: {e}")
 
-    # 6) Kanada Sanctions Listesi (SEMA XML — Düzeltilmiş Etiket Okuyucu)
+    # 6) Kanada Sanctions Listesi (SEMA XML)
     try:
         r = requests.get(
             "https://www.international.gc.ca/world-monde/assets/office_docs/international_relations-relations_internationales/sanctions/sema-lmes.xml",
@@ -532,7 +533,7 @@ def fetch_official_lists(seen_official_ids, seen_urls):
     except Exception as e:
         print(f"Canada XML uyarısı: {e}")
 
-    # 7) T.C. İçişleri, NCA ve AB Yaptırım Basın Duyuruları (AI Doğrulamasına Gidecek)
+    # 7) T.C. İçişleri, NCA ve AB Yaptırım Basın Duyuruları
     official_web_queries = [
         ("T.C. İçişleri Terör Arananlar", '(site:terorarananlar.pol.tr OR site:icisleri.gov.tr) ("terör arananlar" OR "kırmızı kategori" OR "gri kategori" OR "turuncu kategori" OR "malvarlığı dondurma") when:7d'),
         ("NCA (UK) Most Wanted", 'site:nationalcrimeagency.gov.uk ("most wanted" OR "arrested" OR "extradited" OR "Turkey") when:7d'),
@@ -564,7 +565,7 @@ def fetch_official_lists(seen_official_ids, seen_urls):
     return updates, web_official_candidates, list(known_ids)
 
 
-# --- GEMINI AI ANALİZ (RATE LIMIT VE YEDEK MODEL KORUMALI) ---
+# --- GEMINI AI ANALİZ (HIZ SINIRI VE JSON DOĞRULAMA KORUMALI) ---
 def call_gemini_with_fallback(client, prompt, preferred_model=None):
     ordered_models = []
     if preferred_model:
@@ -573,7 +574,7 @@ def call_gemini_with_fallback(client, prompt, preferred_model=None):
         if m not in ordered_models:
             ordered_models.append(m)
 
-    for attempt in range(2):
+    for attempt in range(3):
         for model_name in ordered_models:
             try:
                 response = client.models.generate_content(
@@ -586,15 +587,16 @@ def call_gemini_with_fallback(client, prompt, preferred_model=None):
                     ),
                 )
                 if response and response.text:
-                    return response.text, model_name
+                    parsed_json = json.loads(response.text)
+                    return parsed_json, model_name
             except Exception as e:
                 err_str = str(e)
                 print(f"Model {model_name} uyarısı (Deneme {attempt + 1}): {err_str}")
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "503" in err_str:
-                    time.sleep(10)
+                    time.sleep(8)
                 else:
                     time.sleep(2)
-        time.sleep(15)
+        time.sleep(12)
     return None, None
 
 
@@ -627,17 +629,13 @@ Sadece raporda KALMASI GEREKEN kayıtların kodlarını aşağıdaki JSON format
 }}
 """
     time.sleep(5)
-    raw_text, _ = call_gemini_with_fallback(client, prompt, working_model)
-    if not raw_text:
+    parsed, _ = call_gemini_with_fallback(client, prompt, working_model)
+    if not isinstance(parsed, dict):
         return results
 
-    try:
-        parsed = json.loads(raw_text)
-        keep_set = {str(x).strip().strip("[]") for x in parsed.get("keep_ids", [])}
-        if keep_set:
-            return [r for r in results if r["_dedup_id"] in keep_set]
-    except Exception as e:
-        print(f"Tekilleştirme parse uyarısı: {e}")
+    keep_set = {str(x).strip().strip("[]") for x in parsed.get("keep_ids", [])}
+    if keep_set:
+        return [r for r in results if r["_dedup_id"] in keep_set]
 
     return results
 
@@ -653,7 +651,7 @@ def analyze_all_items(all_items):
     results = []
     working_model = None
 
-    batch_size = 55
+    batch_size = 35
     for i in range(0, len(all_items), batch_size):
         if i > 0:
             time.sleep(6)
@@ -697,16 +695,23 @@ MASAK KATEGORİLERİ:
 ]
 Eğer riskli kayıt yoksa boş liste [] döndür.
 """
-        raw_text, used_model = call_gemini_with_fallback(client, prompt, working_model)
-        if raw_text is None:
-            print("Uyarı: Bu paket için tüm AI modelleri hız sınırına takıldı, ham veri basılmadı.")
+        parsed, used_model = call_gemini_with_fallback(client, prompt, working_model)
+        if parsed is None:
+            print("Uyarı: Bu paket için tüm AI modelleri yanıt vermedi, ham veri basılmadı.")
             continue
 
         working_model = used_model
-        try:
-            parsed = json.loads(raw_text)
+        if isinstance(parsed, dict):
+            for val in parsed.values():
+                if isinstance(val, list):
+                    parsed = val
+                    break
+
+        if isinstance(parsed, list):
             code_map = {c["item_code"]: c for c in batch}
             for item in parsed:
+                if not isinstance(item, dict):
+                    continue
                 raw_code = str(item.get("item_code", "")).strip().strip("[]")
                 orig = code_map.get(raw_code)
                 if orig:
@@ -717,8 +722,6 @@ Eğer riskli kayıt yoksa boş liste [] döndür.
                     item["extra"] = orig["extra"]
                     item["is_high_priority"] = item.get("sk_code") in HIGH_PRIORITY_CODES
                     results.append(item)
-        except Exception as e:
-            print(f"JSON parse hatası: {e}")
 
     results = deduplicate_findings(results, client, working_model)
     return results
@@ -863,7 +866,9 @@ def send_email(html_content, total_count):
 
 def main():
     seen_data = load_seen()
-    seen_urls = set(seen_data["urls"])
+    seen_urls = set() if IS_MANUAL_RUN else set(seen_data["urls"])
+    if IS_MANUAL_RUN:
+        print("Manuel tetikleme algılandı: Son 24 saatlik haberler baştan taranıyor...")
 
     domestic = fetch_domestic_news(seen_urls)
     foreign = fetch_foreign_news(seen_urls)
