@@ -397,7 +397,6 @@ def fetch_social_media(seen_urls):
 
 # --- 4. RESMİ LİSTELER (YALNIZCA TÜRK VATANDAŞI / TÜRKİYE BAĞLANTILI KAYITLAR) ---
 def fetch_official_lists(seen_official_ids, seen_urls):
-    # Sadece v3 Türkiye kayıtlarını tut (eski 15 bin yabancı kaydı temizle)
     has_v3_baseline = "baseline_tr_v3" in seen_official_ids
     known_tr_ids = {x for x in seen_official_ids if x.startswith("trv3_")} if has_v3_baseline else set()
 
@@ -704,7 +703,7 @@ def deduplicate_findings(results, client, working_model):
     prompt = f"""
 Aşağıda günlük MASAK uyum raporuna girmek üzere seçilmiş kayıtlar yer alıyor.
 Görevlerin:
-1. AYNI OLAYI / OPERASYONU / SORUŞTURMAYI anlatan mükerrer kayıtlar varsa (örneğin aynı gün yapılan 11 gözaltılı pasaport/resmi belgede sahtecilik haberinin farklı gazetelerdeki başlıkları veya hem ulusal basında hem sosyal medyada geçen aynı operasyon) SADECE EN AÇIKLAYICI 1 TANESİNİ tut, diğer tüm tekrarları çıkar.
+1. AYNI OLAYI / OPERASYONU / SORUŞTURMAYI anlatan mükerrer kayıtlar varsa (örneğin aynı gün yapılan sahte pasaport/resmi belgede sahtecilik haberinin farklı gazetelerdeki başlıkları veya hem ulusal basında hem sosyal medyada geçen aynı operasyon) SADECE EN AÇIKLAYICI 1 TANESİNİ tut, diğer tüm tekrarları çıkar.
 2. Yurt dışı (foreign) veya resmi duyuru (official_web) kayıtları arasında TÜRK VATANDAŞI, TÜRK ŞİRKETİ veya TÜRKİYE ile doğrudan bağı olmayan yabancı ülke olaylarını (ör. sadece Irak, Somali, Rusya içi olaylar) KESİNLİKLE çıkar.
 3. Depremde yıkılan bina müteahhidi, orman yangını, trafik kazası gibi mali suç / MASAK öncül suçu olmayan olayları ve sıradan tüketici şikayetlerini çıkar.
 
@@ -823,6 +822,14 @@ def build_email_html(findings, official_updates, stats):
     foreign_items = [f for f in findings if f["channel"] == "foreign"]
     social_items = [f for f in findings if f["channel"] == "social"]
 
+    sec_num = 0
+    sections_html = []
+
+    def next_num():
+        nonlocal sec_num
+        sec_num += 1
+        return sec_num
+
     def make_news_rows(items, badge_color):
         rows = ""
         for item in items:
@@ -846,12 +853,13 @@ def build_email_html(findings, official_updates, stats):
             """
         return rows
 
-    def make_section(title, color, bg_header, items, badge_color):
+    def add_news_section(title, color, bg_header, items, badge_color):
         if not items:
-            return ""
-        return f"""
+            return
+        n = next_num()
+        sections_html.append(f"""
         <h3 style="color:{color}; border-bottom:2px solid {color}; padding-bottom:5px; margin-top:25px;">
-            {title} ({len(items)} Kayıt)
+            {n}. {title} ({len(items)} Kayıt)
         </h3>
         <table style="border-collapse:collapse; width:100%; font-size:13px; margin-bottom:20px;">
             <thead>
@@ -863,9 +871,24 @@ def build_email_html(findings, official_updates, stats):
             </thead>
             <tbody>{make_news_rows(items, badge_color)}</tbody>
         </table>
-        """
+        """)
 
-    official_html = ""
+    # Basın ve sosyal medyada hiç kayıt yoksa bilgi kutusu ekle; varsa önce Kırmızı Alarm'ı bas
+    if not findings:
+        n = next_num()
+        sections_html.append(f"""
+        <h3 style="color:#2e7d32; border-bottom:2px solid #2e7d32; padding-bottom:5px; margin-top:25px;">
+            {n}. Basın ve Sosyal Medya Taraması (0 Kayıt)
+        </h3>
+        <div style="background:#e8f5e9; border-left:4px solid #2e7d32; padding:10px 14px; font-size:13px; color:#333; margin-bottom:20px;">
+            Son 24 saatte taranan ulusal/yurt dışı haber kaynakları ve sosyal medya platformlarında yeni bir uyum riski tespit edilmedi.
+        </div>
+        """)
+    else:
+        add_news_section("Yüksek Öncelikli / Kırmızı Alarm (Ulusal Basın)", "#c62828", "#fdecea", domestic_high, "#c62828")
+
+    # Resmi Kurum Listeleri (Her gün görünür: Yeni kayıt varsa tablo, yoksa kontrol onay kutusu)
+    off_num = next_num()
     if official_updates:
         off_rows = ""
         for u in official_updates:
@@ -886,9 +909,9 @@ def build_email_html(findings, official_updates, stats):
                 </td>
             </tr>
             """
-        official_html = f"""
+        sections_html.append(f"""
         <h3 style="color:#4a148c; border-bottom:2px solid #4a148c; padding-bottom:5px; margin-top:25px;">
-            2. Resmi Kurum Arananlar & Yaptırım Listeleri — Sadece TR Bağlantılı ({len(official_updates)} Yeni Güncelleme)
+            {off_num}. Resmi Kurum Arananlar &amp; Yaptırım Listeleri — Sadece TR Bağlantılı ({len(official_updates)} Yeni Güncelleme)
         </h3>
         <table style="border-collapse:collapse; width:100%; font-size:13px; margin-bottom:20px;">
             <thead>
@@ -900,23 +923,29 @@ def build_email_html(findings, official_updates, stats):
             </thead>
             <tbody>{off_rows}</tbody>
         </table>
-        """
+        """)
+    else:
+        sections_html.append(f"""
+        <h3 style="color:#4a148c; border-bottom:2px solid #4a148c; padding-bottom:5px; margin-top:25px;">
+            {off_num}. Resmi Kurum Arananlar &amp; Yaptırım Listeleri — Sadece TR Bağlantılı (0 Yeni Güncelleme)
+        </h3>
+        <div style="background:#f3e5f5; border-left:4px solid #4a148c; padding:10px 14px; font-size:13px; color:#333; margin-bottom:20px;">
+            FBI Wanted, INTERPOL (Red &amp; UN Notices), BM Güvenlik Konseyi, OFAC SDN, UK Sanctions, NCA Most Wanted, AB Mali Yaptırımlar, Kanada Sanctions ve T.C. İçişleri Terör Arananlar listeleri kontrol edildi; son 24 saatte Türkiye veya Türk vatandaşı bağlantılı <strong>yeni bir kayıt eklenmedi.</strong>
+        </div>
+        """)
 
-    body_sections = (
-        make_section("1. Yüksek Öncelikli / Kırmızı Alarm (Ulusal Basın)", "#c62828", "#fdecea", domestic_high, "#c62828")
-        + official_html
-        + make_section("3. Yurt Dışı Basın — Türkiye / Türk Vatandaşı Bağlantılı Vakalar", "#00695c", "#e0f2f1", foreign_items, "#00695c")
-        + make_section("4. Sosyal Medya & Çevrim İçi Platformlar (X, Reddit, YouTube, TikTok, Instagram, Şikayetvar, Ekşi)", "#e65100", "#fff3e0", social_items, "#e65100")
-        + make_section("5. Diğer Şüphe Kategorileri (Ulusal Basın)", "#1565c0", "#e8f0fe", domestic_norm, "#1565c0")
-    )
+    # Kalan Bölümler
+    if findings:
+        add_news_section("Yurt Dışı Basın — Türkiye / Türk Vatandaşı Bağlantılı Vakalar", "#00695c", "#e0f2f1", foreign_items, "#00695c")
+        add_news_section("Sosyal Medya & Çevrim İçi Platformlar (X, Reddit, YouTube, TikTok, Instagram, Şikayetvar, Ekşi)", "#e65100", "#fff3e0", social_items, "#e65100")
+        add_news_section("Diğer Şüphe Kategorileri (Ulusal Basın)", "#1565c0", "#e8f0fe", domestic_norm, "#1565c0")
 
-    if not body_sections.strip():
-        body_sections = "<p style='color:#2e7d32; font-weight:bold;'>Son 24 saatte taranan ulusal/yurt dışı kaynaklar, sosyal medya platformları ve resmi listelerde Türkiye bağlantılı yeni bir uyum riski tespit edilmedi.</p>"
+    body_sections = "".join(sections_html)
 
     return f"""
     <html>
     <body style="font-family: Arial, sans-serif; color:#222; line-height:1.5;">
-        <h2 style="color:#0b3d91;">Günlük MASAK İstihbarat & Olumsuz Medya Raporu — {today_str}</h2>
+        <h2 style="color:#0b3d91;">Günlük MASAK İstihbarat &amp; Olumsuz Medya Raporu — {today_str}</h2>
         <div style="background:#f8f9fa; border:1px solid #e0e0e0; padding:12px; border-radius:6px; font-size:13px; margin-bottom:20px;">
             <strong>Tarama Özeti:</strong>
             Ulusal Basın Adayı: <strong>{stats['domestic']}</strong> |
