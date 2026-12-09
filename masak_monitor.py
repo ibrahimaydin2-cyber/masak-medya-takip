@@ -139,12 +139,13 @@ DOMESTIC_QUERIES = [
 ]
 
 # 2. YURT DIŞI BASIN SORGULARI
+# 2. YURT DIŞI BASIN SORGULARI (Google 32 kelime sınırına tam uyumlu)
 FOREIGN_QUERIES = [
-    '("Turkish citizen" OR "Turkish national" OR "Turkish man" OR "Turkish woman" OR "Turkish businessman" OR "Turkish company") ("money laundering" OR "illegal betting" OR "fraud" OR "sanctions" OR "bribery" OR "terrorist financing" OR "cocaine" OR "smuggling") when:2d',
-    '("Turkish" OR "Turkey" OR "Türkiye") ("illegal betting" OR "online gambling" OR "Curacao" OR "Curaçao" OR "OFAC" OR "sanctions evasion" OR "frozen assets") when:2d',
-    '("Turkish citizen" OR "Turkish national" OR "Turkish suspect" OR "Turkish crime boss") ("arrested" OR "indicted" OR "charged" OR "extradited" OR "FBI" OR "Interpol" OR "Europol") when:2d',
-    '("Turkey-based" OR "Istanbul-based" OR "Turkish fintech" OR "Turkish bank") ("sanctioned" OR "indicted" OR "money laundering" OR "ponzi" OR "crypto scam" OR "OFAC") when:2d',
-    '(site:justice.gov OR site:europol.europa.eu OR site:occrp.org OR site:igamingbusiness.com OR site:sbcnews.co.uk) ("Turkey" OR "Türkiye" OR "Turkish" OR "Istanbul") when:7d',
+    '("Turkish citizen" OR "Turkish national" OR "Turkish businessman" OR "Turkish company") ("money laundering" OR "fraud" OR "sanctions" OR "bribery") when:2d',
+    '("Turkish man" OR "Turkish woman" OR "Turkish suspect" OR "Turkish crime boss") ("arrested" OR "indicted" OR "extradited" OR "cocaine" OR "smuggling") when:2d',
+    '("Turkey" OR "Türkiye" OR "Turkish") ("illegal betting" OR "Curacao" OR "Curaçao" OR "OFAC" OR "sanctions evasion" OR "terrorist financing") when:2d',
+    '("Turkey-based" OR "Istanbul-based" OR "Turkish") ("FBI" OR "Interpol" OR "Europol" OR "frozen assets" OR "ponzi" OR "crypto scam") when:2d',
+    '(site:justice.gov OR site:europol.europa.eu OR site:occrp.org OR site:igamingbusiness.com OR site:balkaninsight.com) ("Turkey" OR "Türkiye" OR "Turkish") when:7d',
 ]
 
 # 3. SOSYAL MEDYA SORGULARI (İsim/Platform/İfşa Odaklı)
