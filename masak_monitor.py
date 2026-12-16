@@ -55,7 +55,8 @@ EXCLUDED_FOREIGN_DOMAINS = TARGET_DOMAINS + [
     "dailysabah.com", "trtworld.com", "hurriyetdailynews.com",
     "anews.com.tr", "yenisafak.com", "turkiyetoday.com", "ssbulten.com.tr",
     "turkishminute.com", "nordicmonitor.com", "bianet.org", "duvarenglish.com",
-    "paturkey.com"
+    "paturkey.com", "trt.net.tr", "gazeteduvar.com.tr", "yeniakit.com.tr",
+    "star.com.tr", "aksam.com.tr"
 ]
 
 HIGH_PRIORITY_CODES = {
@@ -69,14 +70,95 @@ HIGH_PRIORITY_KEYWORDS = [
     "bahis", "kumar", "kara para", "karapara", "aklama", "terör", "finansman"
 ]
 
+# Kırmızı alarm (1. bölüm) ölçek eşikleri — uyum ekibinin risk iştahına göre buradan ayarlanır
+HP_MIN_PROVINCES = 5        # 5+ ilde eşzamanlı operasyon
+HP_MIN_DETAINEES = 40       # 40+ gözaltı / tutuklama / şüpheli
+HP_MIN_TRY_MILLION = 100    # 100 milyon TL üzeri vurgun
+HP_MIN_FX_MILLION = 3       # 3 milyon USD/EUR üzeri vurgun
+
+# Resmi kaynak sel koruması: referans (baseline) sonrası tek çalışmada bundan fazla "yeni" TR kaydı
+# çıkarsa dosya formatı değişmiş sayılır, kayıtlar basılmaz, yeniden referans alınır.
+UK_FLOOD_LIMIT = 15
+INTERPOL_FLOOD_LIMIT = 10
+UK_MIN_HEALTHY_IDS = 500    # UK dosyası en az bu kadar benzersiz kayıt içermiyorsa ayrıştırma sağlıksız sayılır
+
 # Çalışma sırasında hata veren / veri döndürmeyen kaynaklar (e-postada uyarı olarak gösterilir)
 SOURCE_WARNINGS = []
+# Kaynak sağlık kaydı: bu çalışmada GERÇEKTEN başarıyla taranan kaynaklar (ad -> kısa not)
+SOURCE_OK = {}
+# Bu çalışmada hata veren kaynaklar (ad -> hata ayrıntısı)
+SOURCE_FAILED = {}
+
+# 2. bölümde "kontrol edildi / edilemedi" listesinde gösterilen resmi kaynaklar (mailde bu sırayla)
+OFFICIAL_SOURCE_NAMES = [
+    "Resmî Gazete / MASAK Kararı (duyuru araması)",
+    "T.C. İçişleri Terör Arananlar (duyuru araması)",
+    "FBI Wanted API",
+    "INTERPOL Red/UN Notices",
+    "INTERPOL Kırmızı Bülten (basın taraması — dolaylı)",
+    "BM (UN) Konsolide Liste",
+    "OFAC SDN",
+    "UK Sanctions List (FCDO)",
+    "NCA (UK) Most Wanted (duyuru araması)",
+    "AB Mali Yaptırımlar (AB Konseyi basın bülteni araması)",
+    "US Treasury / OFAC Basın Duyuruları (duyuru araması)",
+    "Kanada Sanctions",
+]
+
+INTERPOL_MANUAL_URL = "https://www.interpol.int/How-we-work/Notices/Red-Notices/View-Red-Notices"
+INTERPOL_PRESS_AGENCY = "INTERPOL Kırmızı Bülten (basın üzerinden)"
 
 
 def warn_source(name, detail):
     msg = f"{name}: {detail}"
     print(f"KAYNAK UYARISI -> {msg}")
     SOURCE_WARNINGS.append(msg)
+    SOURCE_FAILED[name] = str(detail)
+    # Bir kaynak aynı çalışmada hem başarılı hem hatalı görünmesin
+    SOURCE_OK.pop(name, None)
+
+
+def mark_source_ok(name, note=""):
+    """Kaynağı 'bugün başarıyla kontrol edildi' olarak işaretler (aynı çalışmada hata verdiyse işaretlemez)."""
+    if name in SOURCE_FAILED:
+        return
+    SOURCE_OK[name] = note
+
+
+def parse_feed_checked(url):
+    """feedparser.parse sarmalayıcısı. (girdiler, hata_metni) döndürür; hata yoksa hata_metni None.
+    HTTP 200 + 0 girdi normaldir ("taradı, sonuç yok"); HTTP 4xx/5xx veya ayrıştırılamayan boş yanıt hatadır."""
+    try:
+        feed = feedparser.parse(url)
+    except Exception as e:
+        return [], f"istisna: {str(e)[:80]}"
+    status = feed.get("status")
+    entries = list(feed.get("entries") or [])
+    if status is not None and status >= 400:
+        return [], f"HTTP {status}"
+    if feed.get("bozo") and not entries:
+        exc = feed.get("bozo_exception")
+        detail = str(exc)[:80] if exc else "ayrıştırılamayan yanıt"
+        return [], (f"HTTP {status} / {detail}" if status else f"erişilemedi ({detail})")
+    return entries, None
+
+
+def report_channel_feed_health(label, total_queries, errors):
+    """Google News sorgu hatalarını kanal bazında tek uyarıda toplar (sorgu başına uyarı = gürültü)."""
+    if errors:
+        reasons = sorted(set(errors))
+        warn_source(
+            label,
+            f"{total_queries} sorgudan {len(errors)} tanesi başarısız ({', '.join(reasons)[:120]}); "
+            "bu kanalın sonuçları eksik olabilir",
+        )
+    else:
+        mark_source_ok(label, f"{total_queries} sorgu")
+
+
+def tr_lower(text):
+    """Türkçe uyumlu küçük harf (İ->i, I->ı)."""
+    return str(text or "").replace("İ", "i").replace("I", "ı").lower()
 
 JUNK_PATTERNS = [
     "kredi kartı aidat", "otomatik paket", "kaba tutum", "numara kime ait",
@@ -130,8 +212,10 @@ ANALYSIS_RESPONSE_SCHEMA = types.Schema(
             "entities": types.Schema(type=types.Type.STRING),
             "clean_headline": types.Schema(type=types.Type.STRING),
             "reason": types.Schema(type=types.Type.STRING),
+            # Zorlama sınıflandırma engeli: DOGRUDAN = fiil kategorinin tanımına doğrudan giriyor, ZAYIF = benzetme
+            "sk_fit": types.Schema(type=types.Type.STRING),
         },
-        required=["item_code", "sk_code", "sk_name", "entities", "clean_headline", "reason"],
+        required=["item_code", "sk_code", "sk_name", "entities", "clean_headline", "reason", "sk_fit"],
     ),
 )
 
@@ -256,6 +340,28 @@ def is_turkish_ofac_individual(remarks):
     return False
 
 
+TR_COUNTRY_REGEX = re.compile(r"\b(turkey|türkiye|turkiye|turkish|türk)\b", re.IGNORECASE)
+
+
+def is_tr_country_value(value):
+    """Uyruk/ülke alanı Türkiye mi? 'Turkmenistan', 'Turks and Caicos' gibi değerler eşleşmez."""
+    if not value:
+        return False
+    cleaned = tr_lower(value)
+    for phrase in FALSE_TR_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+    return bool(TR_COUNTRY_REGEX.search(cleaned))
+
+
+def is_turkish_person(nationalities_text, pob_text="", doc_text=""):
+    """Gerçek kişilerde yalnız Türk vatandaşı: uyruk alanı doluysa ve Türkiye içermiyorsa (doğum yeri
+    Türkiye olsa bile) RET; uyruk Türkiye ise KABUL; uyruk boşsa doğum yeri / belge Türkiye ise KABUL."""
+    nat = (nationalities_text or "").strip()
+    if nat:
+        return is_tr_country_value(nat)
+    return is_strictly_tr_related(f"{pob_text or ''} {doc_text or ''}")
+
+
 def is_recent_entry(entry, max_hours=36):
     pub_parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if not pub_parsed:
@@ -325,11 +431,124 @@ def normalize_sk_code(code):
     return f"SK-{int(m.group(1)):02d}" if m else str(code or "").strip()
 
 
+def parse_tr_number(num_str):
+    """'1.250' -> 1250, '2,5' -> 2.5, '150' -> 150 (Türkçe binlik/ondalık ayırıcıları)."""
+    s = str(num_str or "").strip()
+    if re.fullmatch(r"\d{1,3}([.,]\d{3})+", s):
+        return float(re.sub(r"[.,]", "", s))
+    try:
+        return float(s.replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+HS_PROVINCE_RE = re.compile(r"\b(\d{1,2})\s*(il|ilde|ili)\b")
+HS_DETAINEE_RE = re.compile(
+    r"\b(\d{1,3}(?:[.,]\d{3})+|\d{1,4})\s*(?:kişi\w*\s+|şüpheli\w*\s+|zanlı\w*\s+)?(gözaltı|tutukla|şüpheli|zanlı)"
+)
+HS_AMOUNT_RE = re.compile(
+    r"\b(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d+)?)\s*(milyon|milyar)\s*(lira|tl|₺|dolar|usd|euro|avro|€|\$)"
+)
+HS_OPERATION_RE = re.compile(r"operasyon|gözaltı|tutukla|yakala")
+HS_ORG_RE = re.compile(r"suç örgüt|organize suç|çete")
+HS_ORG_VIOLENCE_RE = re.compile(r"haraç|silahlı|yağma|tefecilik|kasten öldürme|tehdit")
+
+
+def is_high_scale_event(item):
+    """Ölçülebilir ölçek kuralı (R1-R4): çok illi operasyon, kitlesel gözaltı, yüksek tutar,
+    haraç/silahlı organize suç örgütü. SK kodu 'yüksek öncelikli' listede olmasa da kırmızı alarm."""
+    text = tr_lower(f"{item.get('title', '')} {item.get('snippet', '')} {item.get('reason', '')}")
+
+    # R1 Çok illi operasyon (genelge vb. operasyonsuz metinler hariç)
+    if HS_OPERATION_RE.search(text):
+        provinces = [int(m.group(1)) for m in HS_PROVINCE_RE.finditer(text) if 2 <= int(m.group(1)) <= 81]
+        if provinces and max(provinces) >= HP_MIN_PROVINCES:
+            return True
+
+    # R2 Kitlesel gözaltı / tutuklama
+    detainees = [parse_tr_number(m.group(1)) for m in HS_DETAINEE_RE.finditer(text)]
+    if detainees and max(detainees) >= HP_MIN_DETAINEES:
+        return True
+
+    # R3 Yüksek tutar
+    for m in HS_AMOUNT_RE.finditer(text):
+        value = parse_tr_number(m.group(1))
+        unit, currency = m.group(2), m.group(3)
+        if unit == "milyar":
+            return True
+        if currency in ("lira", "tl", "₺"):
+            if value >= HP_MIN_TRY_MILLION:
+                return True
+        elif value >= HP_MIN_FX_MILLION:
+            return True
+
+    # R4 Organize suç örgütü + haraç/silah/yağma
+    if HS_ORG_RE.search(text) and HS_ORG_VIOLENCE_RE.search(text):
+        return True
+    return False
+
+
 def compute_high_priority(item):
     if normalize_sk_code(item.get("sk_code")) in HIGH_PRIORITY_CODES:
         return True
     combined = f"{item.get('title', '')} {item.get('reason', '')} {item.get('entities', '')}".lower()
-    return any(kw in combined for kw in HIGH_PRIORITY_KEYWORDS)
+    if any(kw in combined for kw in HIGH_PRIORITY_KEYWORDS):
+        return True
+    # Ölçek kuralı yalnızca ulusal basında bölüm seçimi için kullanılır
+    return item.get("channel") == "domestic" and is_high_scale_event(item)
+
+
+_TR_MONTHS = "ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık"
+STAT_PERIOD_RE = re.compile(
+    r"\b(?:son\s+)?(?:bir|\d+)\s+(?:ay|hafta|yıl)(?:da|ta|dır|lık)\b"
+    r"|\bgeçen\s+(?:ay|hafta|yıl)\b"
+    r"|\bson\s+(?:ay|hafta|yıl)(?:da|larda)\b"
+    rf"|\b(?:{_TR_MONTHS})\s+ay(?:ı|ında)\b"
+    r"|\b(?:yıl|yılın)\s+(?:başından|içinde)\b"
+    r"|\byılbaşından\s+bu\s+yana\b"
+    r"|\b\d{4}\s+yılında\b"
+    rf"|\b(?:{_TR_MONTHS})[- ](?:{_TR_MONTHS})\s+döneminde\b"
+)
+STAT_TOTAL_RE = re.compile(
+    r"\b\d+\s+(?:\w+\s+){0,3}operasyon(?:u|lar|larda)?\s+(?:yapıldı|düzenlendi|gerçekleştirildi)"
+    r"|\b\d+\s+operasyon(?:da|lar|larda|a)?\b"
+    r"|\boperasyonlarda\s+\d+"
+    r"|\bbilanço(?:su)?\b"
+    r"|\b(?:toplam|toplamda)\s+\d+"
+)
+
+
+def is_statistics_summary(text):
+    """'Sivas'ta bir ayda 18 göçmen kaçakçılığı operasyonu yapıldı' gibi dönemsel istatistik özetleri.
+    Dönem ifadesi VE toplam ifadesi birlikte aranır ('Bir ayda 3 kez dolandırılan...' elenmez)."""
+    low = tr_lower(text)
+    return bool(STAT_PERIOD_RE.search(low) and STAT_TOTAL_RE.search(low))
+
+
+NO_STAGE_ACTOR_RE = re.compile(r"\b(avukat\w*|müdafi\w*|savunma\w*)")
+NO_STAGE_REQUEST_RE = re.compile(r"\b(istedi|talep etti|talebinde bulundu|itiraz etti)\b")
+NEW_STAGE_RE = re.compile(
+    r"gözaltı|tutukla|yakala|ele geçir|iddianame|hüküm|karar\w*\s+verdi|mahkum edildi|mahkûm edildi"
+    r"|hapis cezası|el kon|kayyum|kayyım|operasyon"
+)
+
+
+def is_no_new_stage(text):
+    """Yalnızca avukat/sanık talebi-itirazı içeren, YENİ adli işlem barındırmayan haber mi?"""
+    low = tr_lower(text)
+    return bool(NO_STAGE_ACTOR_RE.search(low) and NO_STAGE_REQUEST_RE.search(low) and not NEW_STAGE_RE.search(low))
+
+
+def is_weak_sk_fit(item):
+    """Gemini 'sk_fit=ZAYIF' dediyse (zorlama sınıflandırma) True. Alan yok/tanınmıyorsa kayıt tutulur."""
+    val = str(item.get("sk_fit") or "").strip().replace("İ", "I").upper()
+    return val == "ZAYIF"
+
+
+def is_unnamed_social(item):
+    """Sosyal kanalda isim içermeyen (boş veya '(İsim açıklanmadı)') kayıtlar."""
+    ent = tr_lower(item.get("entities", "")).strip()
+    return (not ent) or ("isim açıklanmadı" in ent) or ent in {"-", "yok", "bilinmiyor"}
 
 
 def extract_event_signature(text):
@@ -385,6 +604,10 @@ def pre_deduplicate_candidates(items, past_events):
             continue
         if len(re.findall(r"\w{3,}", core)) < 3:
             continue
+        # Dönemsel istatistik özetleri (aylık/yıllık operasyon bilançoları) somut operasyon değildir
+        if item.get("channel") in ("domestic", "social") and is_statistics_summary(core):
+            print(f"İstatistik özeti elendi: {item['title'][:90]}")
+            continue
         if is_same_past_event(item, past_events):
             continue
 
@@ -410,7 +633,11 @@ def load_seen():
 
 def save_seen(seen_data):
     seen_data["urls"] = list(dict.fromkeys(seen_data["urls"]))[-4500:]
-    seen_data["official_ids"] = list(dict.fromkeys(seen_data["official_ids"]))[-6000:]
+    # baseline_* işaretleri asla kırpılmaz (kırpılırsa ertesi gün tüm resmi liste "yeni" diye basılır)
+    all_ids = list(dict.fromkeys(seen_data["official_ids"]))
+    markers = [x for x in all_ids if str(x).startswith("baseline_")]
+    others = [x for x in all_ids if not str(x).startswith("baseline_")]
+    seen_data["official_ids"] = markers + others[-6000:]
     cutoff_date = (datetime.now(TR_TZ) - timedelta(days=15)).strftime("%Y-%m-%d")
     seen_data["recent_events"] = [
         ev for ev in seen_data.get("recent_events", [])
@@ -426,13 +653,16 @@ def fetch_domestic_news(seen_urls):
     candidates = []
     seen_in_run = set(seen_urls)
 
+    feed_errors = []
     for query in DOMESTIC_QUERIES:
         encoded_q = urllib.parse.quote(query)
         rss_url = f"https://news.google.com/rss/search?q={encoded_q}&hl=tr&gl=TR&ceid=TR:tr"
-        feed = feedparser.parse(rss_url)
+        entries, err = parse_feed_checked(rss_url)
+        if err:
+            feed_errors.append(err)
 
         matched_in_query = 0
-        for entry in feed.entries:
+        for entry in entries:
             if not is_recent_entry(entry, max_hours=36):
                 continue
             source_href = getattr(entry, "source", {}).get("href", "").lower()
@@ -461,6 +691,7 @@ def fetch_domestic_news(seen_urls):
                 break
         time.sleep(0.7)
 
+    report_channel_feed_health("Google News – Ulusal Basın", len(DOMESTIC_QUERIES), feed_errors)
     return candidates
 
 
@@ -474,22 +705,30 @@ def fetch_foreign_news(seen_urls):
         ("hl=en-GB&gl=GB&ceid=GB:en", FOREIGN_QUERIES[:3]),
     ]
 
+    feed_errors = []
+    total_queries = 0
     for edition_params, query_list in editions:
         for query in query_list:
             max_h = 168 if "site:" in query else 54
             encoded_q = urllib.parse.quote(query)
             rss_url = f"https://news.google.com/rss/search?q={encoded_q}&{edition_params}"
-            feed = feedparser.parse(rss_url)
+            total_queries += 1
+            entries, err = parse_feed_checked(rss_url)
+            if err:
+                feed_errors.append(err)
 
             matched_in_query = 0
-            for entry in feed.entries:
+            for entry in entries:
                 if not is_recent_entry(entry, max_hours=max_h):
                     continue
+                link = entry.get("link", "")
                 source_href = getattr(entry, "source", {}).get("href", "").lower()
-                if domain_matches(source_href, EXCLUDED_FOREIGN_DOMAINS):
+                # Kaynak alan adı boşsa haber linkinin alan adı da kontrol edilir
+                if domain_matches(source_href, EXCLUDED_FOREIGN_DOMAINS) or (
+                    not source_href and domain_matches(link, EXCLUDED_FOREIGN_DOMAINS)
+                ):
                     continue
 
-                link = entry.get("link", "")
                 title = strip_source_suffix(clean_title(entry.get("title", "")))
                 if link in seen_in_run or not title:
                     continue
@@ -513,6 +752,7 @@ def fetch_foreign_news(seen_urls):
                     break
             time.sleep(0.7)
 
+    report_channel_feed_health("Google News – Yurt Dışı Basın", total_queries, feed_errors)
     return candidates
 
 
@@ -521,12 +761,15 @@ def fetch_social_media(seen_urls):
     candidates = []
     seen_in_run = set(seen_urls)
 
+    feed_errors = []
     for platform_label, query in SOCIAL_GOOGLE_QUERIES:
         encoded_q = urllib.parse.quote(query)
         rss_url = f"https://news.google.com/rss/search?q={encoded_q}&hl=tr&gl=TR&ceid=TR:tr"
-        feed = feedparser.parse(rss_url)
+        entries, err = parse_feed_checked(rss_url)
+        if err:
+            feed_errors.append(err)
 
-        for entry in feed.entries[:12]:
+        for entry in entries[:12]:
             if not is_recent_entry(entry, max_hours=36):
                 continue
             source_title = clean_title(getattr(entry, "source", {}).get("title", platform_label))
@@ -540,6 +783,7 @@ def fetch_social_media(seen_urls):
             seen_in_run.add(link)
             candidates.append({
                 "channel": "social",
+                "platform": platform_label,
                 "source": source_title,
                 "title": title,
                 "snippet": snippet,
@@ -547,13 +791,17 @@ def fetch_social_media(seen_urls):
                 "extra": ""
             })
         time.sleep(0.7)
+    report_channel_feed_health("Google News – Sosyal Medya Aramaları", len(SOCIAL_GOOGLE_QUERIES), feed_errors)
 
+    reddit_errors = []
     for term in REDDIT_SEARCH_TERMS:
         try:
             q = urllib.parse.quote(term)
             url = f"https://www.reddit.com/search.json?q={q}&sort=top&t=day&limit=8"
             resp = requests.get(url, headers=HTTP_HEADERS, timeout=12)
-            if resp.status_code == 200:
+            if resp.status_code != 200:
+                reddit_errors.append(f"HTTP {resp.status_code}")
+            else:
                 posts = resp.json().get("data", {}).get("children", [])
                 for p in posts:
                     d = p.get("data", {})
@@ -568,6 +816,7 @@ def fetch_social_media(seen_urls):
                     seen_in_run.add(permalink)
                     candidates.append({
                         "channel": "social",
+                        "platform": "Reddit",
                         "source": f"Reddit ({subreddit})",
                         "title": title,
                         "snippet": selftext,
@@ -577,20 +826,318 @@ def fetch_social_media(seen_urls):
             time.sleep(1)
         except Exception as e:
             print(f"Reddit tarama uyarısı ({term}): {e}")
+            reddit_errors.append(f"istisna: {str(e)[:60]}")
 
+    if reddit_errors:
+        warn_source(
+            "Reddit",
+            f"{len(REDDIT_SEARCH_TERMS)} aramadan {len(reddit_errors)} tanesi başarısız ({', '.join(sorted(set(reddit_errors)))[:120]})",
+        )
+    else:
+        mark_source_ok("Reddit", f"{len(REDDIT_SEARCH_TERMS)} arama")
     return candidates
 
 
+# --- RESMİ KAYNAK YARDIMCILARI (sel koruması, INTERPOL, UK FCDO) ---
+def apply_flood_guard(source_name, new_updates, limit):
+    """Referans sonrası tek çalışmada olağandışı sayıda 'yeni' kayıt çıkarsa (format/ID şeması değişmiş
+    olabilir) hiçbirini basmaz; ID'ler zaten bilinenlere eklendiği için yeniden referans alınmış olur."""
+    if len(new_updates) > limit:
+        warn_source(
+            source_name,
+            f"olağandışı sayıda ({len(new_updates)}) yeni kayıt — dosya formatı değişmiş olabilir, "
+            "yeniden referans alındı; manuel kontrol önerilir",
+        )
+        return []
+    return new_updates
+
+
+INTERPOL_SOURCE_NAME = "INTERPOL Red/UN Notices"
+INTERPOL_BASELINE_MARKER = "baseline_interpol_v1"
+
+
+def fetch_interpol_notices(known_tr_ids):
+    """INTERPOL Red & UN bültenleri (yalnız TR uyruklu). Kaynak-özel referans (baseline) işareti yoksa
+    ilk başarılı çalışmada hiçbir şey basılmaz; böylece tüm mevcut bültenler bir gün 'YENİ' diye düşmez."""
+    headers = {
+        **HTTP_HEADERS,
+        "Accept": "application/json",
+        "Referer": "https://www.interpol.int/",
+        "Origin": "https://www.interpol.int",
+    }
+    endpoints = [
+        ("INTERPOL Red Notice (Türk Vatandaşı)", "https://ws-public.interpol.int/notices/v1/red?nationality=TR&resultPerPage=40"),
+        ("INTERPOL-UN Special Notice (Türk Vatandaşı)", "https://ws-public.interpol.int/notices/v1/un?nationality=TR&resultPerPage=40"),
+    ]
+    has_baseline = INTERPOL_BASELINE_MARKER in known_tr_ids
+    new_updates = []
+    errors = []
+    statuses = []
+    tr_count = 0
+
+    for label, start_url in endpoints:
+        page_url = start_url
+        pages_ok = 0
+        err = None
+        visited = set()
+        while page_url and pages_ok < 5 and page_url not in visited:
+            visited.add(page_url)
+            try:
+                r = requests.get(page_url, headers=headers, timeout=15)  # tek deneme; 403'te tekrar yok
+            except Exception as e:
+                err = f"bağlantı hatası: {str(e)[:80]}"
+                break
+            if r.status_code != 200:
+                statuses.append(r.status_code)
+                err = f"HTTP {r.status_code}"
+                break
+            try:
+                data = r.json()
+                notices = (data.get("_embedded") or {}).get("notices") or []
+            except Exception:
+                err = "JSON ayrıştırılamadı"
+                break
+            pages_ok += 1
+            for n in notices:
+                nats = n.get("nationalities") or []
+                if "TR" not in nats:
+                    continue
+                name = f"{n.get('forename') or ''} {n.get('name') or ''}".strip()
+                if not name:
+                    continue
+                tr_count += 1
+                eid = f"trv3_interpol_{n.get('entity_id', '')}"
+                if eid in known_tr_ids:
+                    continue
+                known_tr_ids.add(eid)
+                if has_baseline:
+                    new_updates.append({
+                        "agency": label,
+                        "status": "YENİ BÜLTEN",
+                        "entity": name,
+                        "detail": f"Uyruk: {', '.join(nats)} | Doğum: {n.get('date_of_birth') or '-'}",
+                        "link": INTERPOL_MANUAL_URL,
+                    })
+            next_href = (((data.get("_links") or {}).get("next")) or {}).get("href")
+            page_url = next_href or None
+        if pages_ok == 0:
+            errors.append(f"{label.split(' (')[0]}: {err}")
+        elif err:
+            print(f"INTERPOL sayfalama uyarısı ({label}): {err} — {pages_ok} sayfa okundu")
+
+    if errors:
+        if 403 in statuses:
+            detail = (
+                "HTTP 403 — INTERPOL, GitHub sunucularının IP adreslerini engelliyor; bu kaynak otomatik "
+                "taranamıyor. Kısmi telafi: Kırmızı Bülten basın taraması (2. bölüm). "
+                f"Manuel kontrol: {INTERPOL_MANUAL_URL} (Uyruk: Türkiye filtresi)."
+            )
+        else:
+            detail = f"{'; '.join(errors)} — Manuel kontrol: {INTERPOL_MANUAL_URL} (Uyruk: Türkiye filtresi)."
+        warn_source(INTERPOL_SOURCE_NAME, detail)
+
+    if not has_baseline:
+        # İki uç nokta da başarılıysa referans tamamlanır; aksi hâlde ID'ler sessizce birikir, hiçbir şey basılmaz
+        if not errors:
+            known_tr_ids.add(INTERPOL_BASELINE_MARKER)
+            mark_source_ok(INTERPOL_SOURCE_NAME, f"ilk referans alındı: {tr_count} TR bülteni")
+        return []
+
+    new_updates = apply_flood_guard(INTERPOL_SOURCE_NAME, new_updates, INTERPOL_FLOOD_LIMIT)
+    if not errors:
+        mark_source_ok(INTERPOL_SOURCE_NAME, f"{tr_count} TR bülteni tarandı")
+    return new_updates
+
+
+UK_SOURCE_NAME = "UK Sanctions List (FCDO)"
+UK_BASELINE_MARKER = "baseline_uk_fcdo_v1"
+UK_CSV_URLS = [
+    "https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.csv",
+    "https://docs.fcdo.gov.uk/docs/UK-Sanctions-List.csv",
+]
+UK_LIST_PAGE = "https://www.gov.uk/government/publications/the-uk-sanctions-list"
+
+
+def _norm_header(value):
+    return re.sub(r"\s+", " ", str(value or "").replace("﻿", "")).strip().lower()
+
+
+def find_col(headers, *keys, exclude=()):
+    """Normalize edilmiş başlıklarda anahtar parçayı içeren ilk sütunun indeksi (sütun sırasına dayanıklı)."""
+    for key in keys:
+        for i, h in enumerate(headers):
+            if key in h and not any(x in h for x in exclude):
+                return i
+    return None
+
+
+def parse_uk_sanctions_csv(text):
+    """FCDO UK Sanctions List CSV'sini Unique ID bazında gruplar. (kayıtlar, hata) döndürür."""
+    if not text or text.lstrip()[:1] == "<":
+        return {}, "CSV yerine HTML/boş yanıt döndü"
+    rows = list(csv.reader(io.StringIO(text)))
+    header_idx = None
+    for i, row in enumerate(rows[:10]):
+        if any("unique id" in _norm_header(c) for c in row):
+            header_idx = i
+            break
+    if header_idx is None:
+        return {}, "başlık satırı ('Unique ID') bulunamadı"
+    headers = [_norm_header(h) for h in rows[header_idx]]
+
+    col_id = find_col(headers, "unique id")
+    name_cols = [find_col(headers, f"name {n}") for n in range(1, 6)]
+    col_name6 = find_col(headers, "name 6")
+    if col_name6 is None and not any(c is not None for c in name_cols):
+        col_name6 = next(
+            (i for i, h in enumerate(headers)
+             if h.startswith("name") and not any(x in h for x in ("type", "script", "language", "strength"))),
+            None,
+        )
+    missing = []
+    if col_id is None:
+        missing.append("Unique ID")
+    if col_name6 is None and not any(c is not None for c in name_cols):
+        missing.append("Name")
+    if missing:
+        return {}, f"sütun yapısı değişti: bulunamayan={', '.join(missing)}"
+
+    col_name_type = find_col(headers, "name type")
+    col_dtype = find_col(headers, "designation type", "individual, entity", "entity type")
+    if col_dtype is None:
+        col_dtype = find_col(headers, "type", exclude=("name type", "script", "alias", "id type", "identifier"))
+    col_nat = find_col(headers, "nationalit")
+    col_cob = find_col(headers, "country of birth")
+    col_tob = find_col(headers, "town of birth")
+    col_addr_country = find_col(headers, "address country")
+    col_regime = find_col(headers, "regime")
+    col_date = find_col(headers, "date designated")
+    col_passport = find_col(headers, "passport")
+    addr_cols = [i for i, h in enumerate(headers) if h.startswith("address line")]
+
+    def val(row, idx):
+        return row[idx].strip() if idx is not None and idx < len(row) and row[idx] else ""
+
+    records = {}
+    for row in rows[header_idx + 1:]:
+        uid = val(row, col_id)
+        if not uid:
+            continue
+        first_parts = [val(row, c) for c in name_cols]
+        name = " ".join(x for x in first_parts + [val(row, col_name6)] if x).strip()
+        rec = records.setdefault(uid, {
+            "uid": uid, "name": "", "primary": False, "type": "", "nat": [], "cob": [],
+            "tob": [], "addr_country": [], "addr": [], "regime": "", "date": "", "passport": [],
+        })
+        is_primary = "primary" in val(row, col_name_type).lower()
+        if name and (not rec["name"] or (is_primary and not rec["primary"])):
+            rec["name"] = name
+            rec["primary"] = rec["primary"] or is_primary
+        for key, idx in (("nat", col_nat), ("cob", col_cob), ("tob", col_tob),
+                         ("addr_country", col_addr_country), ("passport", col_passport)):
+            v = val(row, idx)
+            if v and v not in rec[key]:
+                rec[key].append(v)
+        addr = " ".join(val(row, c) for c in addr_cols if val(row, c))
+        if addr and addr not in rec["addr"]:
+            rec["addr"].append(addr)
+        rec["type"] = rec["type"] or val(row, col_dtype)
+        rec["regime"] = rec["regime"] or val(row, col_regime)
+        rec["date"] = rec["date"] or val(row, col_date)
+    return records, None
+
+
+def is_uk_tr_record(rec):
+    """UK kaydı Türk vatandaşı (gerçek kişi) veya Türkiye merkezli/bağlantılı kuruluş mu?"""
+    nat = "; ".join(rec.get("nat") or [])
+    rtype = (rec.get("type") or "").lower()
+    if "individual" in rtype or (not rtype and nat):
+        pob = " ".join((rec.get("cob") or []) + (rec.get("tob") or []))
+        return is_turkish_person(nat, pob, " ".join(rec.get("passport") or []))
+    if any(is_tr_country_value(c) for c in rec.get("addr_country") or []):
+        return True
+    return is_strictly_tr_related(f"{rec.get('name', '')} {' '.join(rec.get('addr') or [])}")
+
+
+def fetch_uk_sanctions(known_tr_ids):
+    """UK Sanctions List — FCDO resmi CSV dosyası (isim + uyruk içerir). Atom akışı isim içermediği için
+    kullanılmaz. Kaynak-özel referans: ilk başarılı çalışmada hiçbir kayıt 'YENİ' diye basılmaz."""
+    records = None
+    errors = []
+    for url in UK_CSV_URLS:
+        host = urllib.parse.urlparse(url).netloc
+        try:
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=40)
+        except Exception as e:
+            errors.append(f"{host}: bağlantı hatası {str(e)[:60]}")
+            continue
+        if r.status_code != 200:
+            errors.append(f"{host}: HTTP {r.status_code}")
+            continue
+        recs, err = parse_uk_sanctions_csv(r.content.decode("utf-8-sig", errors="replace"))
+        if err:
+            errors.append(f"{host}: {err}")
+            continue
+        if len(recs) < UK_MIN_HEALTHY_IDS:
+            errors.append(f"{host}: yalnızca {len(recs)} kayıt ayrıştırıldı (beklenen ≥ {UK_MIN_HEALTHY_IDS})")
+            continue
+        records = recs
+        break
+
+    if records is None:
+        warn_source(
+            UK_SOURCE_NAME,
+            f"Resmi CSV indirilemedi/ayrıştırılamadı — {'; '.join(errors)}. Manuel kontrol: {UK_LIST_PAGE}",
+        )
+        return []
+
+    tr_records = [rec for rec in records.values() if is_uk_tr_record(rec)]
+    has_baseline = UK_BASELINE_MARKER in known_tr_ids
+    new_updates = []
+    for rec in tr_records:
+        kid = f"trv3_ukfcdo_{rec['uid']}"
+        if kid in known_tr_ids:
+            continue
+        known_tr_ids.add(kid)
+        if has_baseline:
+            new_updates.append({
+                "agency": "UK Sanctions List (TR)",
+                "status": "YENİ EKLENDİ",
+                "entity": rec["name"] or rec["uid"],
+                "detail": (
+                    f"Tür: {rec['type'] or '-'} | Rejim: {rec['regime'] or '-'} | "
+                    f"Uyruk: {', '.join(rec['nat']) or '-'} | Listeleme: {rec['date'] or '-'}"
+                ),
+                "link": UK_LIST_PAGE,
+            })
+
+    if not has_baseline:
+        known_tr_ids.add(UK_BASELINE_MARKER)
+        mark_source_ok(UK_SOURCE_NAME, f"ilk referans alındı: {len(tr_records)} TR kaydı")
+        if not tr_records:
+            warn_source(f"{UK_SOURCE_NAME} veri kontrolü", "TR kaydı bulunamadı — ülke yazımı kontrol edilmeli")
+        return []
+
+    new_updates = apply_flood_guard(UK_SOURCE_NAME, new_updates, UK_FLOOD_LIMIT)
+    mark_source_ok(UK_SOURCE_NAME, f"{len(records)} kayıt, {len(tr_records)} TR")
+    return new_updates
+
+
 # --- 4. RESMİ LİSTELER (GERÇEK KİŞİLERDE SADECE TÜRK VATANDAŞI, KURUMLARDA TÜRKİYE ŞİRKETİ) ---
-def fetch_official_lists(seen_official_ids, seen_urls):
+def fetch_official_lists(seen_official_ids, seen_urls, manual_run=False):
     has_v3_baseline = "baseline_tr_v3" in seen_official_ids
-    known_tr_ids = {x for x in seen_official_ids if x.startswith("trv3_")} if has_v3_baseline else set()
+    # Kaynak-özel referans işaretleri (baseline_uk_fcdo_v1, baseline_interpol_v1) de taşınır
+    known_tr_ids = {
+        x for x in seen_official_ids if x.startswith("trv3_") or x.startswith("baseline_")
+    } if has_v3_baseline else set()
+    known_tr_ids.discard("baseline_tr_v3")
 
     updates = []
     web_official_candidates = []
 
     # 1) FBI Wanted API (Sadece Uyruğu Turkish veya Doğum Yeri Türkiye olanlar)
     try:
+        fbi_pages_ok = 0
         for page in [1, 2]:
             r = requests.get(
                 f"https://api.fbi.gov/wanted/v1/list?pageSize=50&page={page}",
@@ -600,15 +1147,17 @@ def fetch_official_lists(seen_official_ids, seen_urls):
             if r.status_code != 200:
                 warn_source("FBI Wanted API", f"HTTP {r.status_code}")
                 break
-            for item in r.json().get("items", []):
+            fbi_items = r.json().get("items", [])
+            fbi_pages_ok += 1
+            for item in fbi_items:
                 title = (item.get("title") or "").strip()
                 if not title:
                     continue
-                nats = [str(n).lower() for n in (item.get("nationalities") or [])]
+                nats = [str(n) for n in (item.get("nationalities") or []) if n]
                 pob = item.get("place_of_birth") or ""
 
-                is_tr_person = ("turkish" in nats) or ("turkey" in nats) or is_strictly_tr_related(pob)
-                if not is_tr_person:
+                # Uyruk doluysa ve Türk değilse (doğum yeri Türkiye olsa bile) ELE
+                if not is_turkish_person(", ".join(nats), pob):
                     continue
 
                 uid = f"trv3_fbi_{item.get('uid', '')}"
@@ -625,42 +1174,16 @@ def fetch_official_lists(seen_official_ids, seen_urls):
                             "detail": f"Kategori: {subjects} — {desc}",
                             "link": item.get("url", "https://www.fbi.gov/wanted"),
                         })
+        if fbi_pages_ok:
+            mark_source_ok("FBI Wanted API", f"{fbi_pages_ok} sayfa")
     except Exception as e:
         warn_source("FBI Wanted API", str(e)[:150])
 
-    # 2) INTERPOL Red Notices & UN Special Notices (Sadece TR Uyruklu Vatandaşlar)
+    # 2) INTERPOL Red Notices & UN Special Notices (Sadece TR Uyruklu Vatandaşlar; kaynak-özel referanslı)
     try:
-        interpol_endpoints = [
-            ("INTERPOL Red Notice (Türk Vatandaşı)", "https://ws-public.interpol.int/notices/v1/red?nationality=TR&resultPerPage=40"),
-            ("INTERPOL-UN Special Notice (Türk Vatandaşı)", "https://ws-public.interpol.int/notices/v1/un?nationality=TR&resultPerPage=40"),
-        ]
-        for label, i_url in interpol_endpoints:
-            r = requests.get(i_url, headers=HTTP_HEADERS, timeout=15)
-            if r.status_code != 200:
-                warn_source(label, f"HTTP {r.status_code} (INTERPOL bulut/GitHub IP'lerini sıkça engeller)")
-            else:
-                notices = r.json().get("_embedded", {}).get("notices", [])
-                for n in notices:
-                    nats = n.get("nationalities") or []
-                    if "TR" not in nats:
-                        continue
-                    name = f"{n.get('forename') or ''} {n.get('name') or ''}".strip()
-                    if not name:
-                        continue
-                    eid = f"trv3_interpol_{n.get('entity_id', '')}"
-                    if eid not in known_tr_ids:
-                        known_tr_ids.add(eid)
-                        if has_v3_baseline:
-                            dob = n.get("date_of_birth", "-")
-                            updates.append({
-                                "agency": label,
-                                "status": "YENİ BÜLTEN",
-                                "entity": name,
-                                "detail": f"Uyruk: {', '.join(nats)} | Doğum: {dob}",
-                                "link": "https://www.interpol.int/How-we-work/Notices/Red-Notices/View-Red-Notices",
-                            })
+        updates.extend(fetch_interpol_notices(known_tr_ids))
     except Exception as e:
-        warn_source("INTERPOL API", str(e)[:150])
+        warn_source(INTERPOL_SOURCE_NAME, str(e)[:150])
 
     # 3) BM (UN) Consolidated Sanctions XML (Bireylerde Sadece TR Uyruk/Doğum/Belge, Kurumlarda TR Adres)
     try:
@@ -675,7 +1198,8 @@ def fetch_official_lists(seen_official_ids, seen_urls):
                         nat_text = " ".join(v.text or "" for v in node.findall(".//NATIONALITY/VALUE"))
                         pob_text = " ".join(node.find(".//INDIVIDUAL_PLACE_OF_BIRTH").itertext()) if node.find(".//INDIVIDUAL_PLACE_OF_BIRTH") is not None else ""
                         doc_text = " ".join(node.find(".//INDIVIDUAL_DOCUMENT").itertext()) if node.find(".//INDIVIDUAL_DOCUMENT") is not None else ""
-                        if not is_strictly_tr_related(f"{nat_text} {pob_text} {doc_text}"):
+                        # Uyruk alanı doluysa ve Türkiye içermiyorsa (doğum yeri Türkiye olsa bile) ELE
+                        if not is_turkish_person(nat_text, pob_text, doc_text):
                             continue
                     else:
                         full_entity_text = " ".join(node.itertext())
@@ -707,6 +1231,7 @@ def fetch_official_lists(seen_official_ids, seen_urls):
                                 "detail": f"Liste: {list_type} ({last_upd}) — {comments}",
                                 "link": "https://main.un.org/securitycouncil/en/content/un-sc-consolidated-list",
                             })
+            mark_source_ok("BM (UN) Konsolide Liste")
     except Exception as e:
         warn_source("BM (UN) Konsolide Liste", str(e)[:150])
 
@@ -760,32 +1285,15 @@ def fetch_official_lists(seen_official_ids, seen_urls):
                             "detail": f"Tür: {sdn_type} | Program: {program}{addr_note} — {remarks[:180]}",
                             "link": "https://sanctionssearch.ofac.treas.gov/",
                         })
+            mark_source_ok("OFAC SDN")
     except Exception as e:
         warn_source("OFAC SDN", str(e)[:150])
 
-    # 5) UK Sanctions List
+    # 5) UK Sanctions List — FCDO resmi CSV (isimli; kaynak-özel referanslı, sel korumalı)
     try:
-        feed = feedparser.parse("https://www.gov.uk/government/publications/the-uk-sanctions-list.atom")
-        if not feed.entries:
-            warn_source("UK Sanctions List", "Atom akışı boş/erişilemedi")
-        for entry in feed.entries[:25]:
-            title = clean_title(entry.get("title", ""))
-            summary = clean_title(entry.get("summary", ""))
-            if not title or not is_strictly_tr_related(f"{title} {summary}"):
-                continue
-            eid = f"trv3_uk_{entry.get('id', entry.get('link', ''))}"
-            if eid not in known_tr_ids:
-                known_tr_ids.add(eid)
-                if has_v3_baseline:
-                    updates.append({
-                        "agency": "UK Sanctions List (TR Bağlantılı)",
-                        "status": "LİSTE GÜNCELLEMESİ",
-                        "entity": title,
-                        "detail": summary[:180],
-                        "link": entry.get("link", "https://www.gov.uk/government/publications/the-uk-sanctions-list"),
-                    })
+        updates.extend(fetch_uk_sanctions(known_tr_ids))
     except Exception as e:
-        warn_source("UK Sanctions List", str(e)[:150])
+        warn_source(UK_SOURCE_NAME, str(e)[:150])
 
     # 6) Kanada Sanctions Listesi
     try:
@@ -831,25 +1339,53 @@ def fetch_official_lists(seen_official_ids, seen_urls):
                             "detail": f"Ülke/Rejim: {country or 'Türkiye Bağlantılı'} | Program: {schedule or '-'}",
                             "link": "https://www.international.gc.ca/world-monde/international_relations-relations_internationales/sanctions/consolidated-consolide.aspx",
                         })
+            mark_source_ok("Kanada Sanctions")
     except Exception as e:
         warn_source("Kanada Sanctions", str(e)[:150])
 
-    # 7A) Yurt İçi Resmi Duyurular (Resmî Gazete / MASAK & T.C. İçişleri)
-    tr_official_queries = [
-        ("Resmî Gazete / MASAK Kararı", '(site:resmigazete.gov.tr OR site:masak.hazine.gov.tr) ("malvarlığının dondurulması" OR "mal varlığının dondurulması" OR "6415" OR "7262") when:7d'),
-        ("T.C. İçişleri Terör Arananlar", '(site:terorarananlar.pol.tr OR site:icisleri.gov.tr) ("terör arananlar" OR "kırmızı kategori" OR "turuncu kategori" OR "gri kategori" OR "malvarlığı dondurma") when:3d'),
+    # 7) Resmi duyuru aramaları (Google News üzerinden; liste taraması DEĞİL, duyuru/haber araması).
+    # (durum adı, rapordaki kurum etiketi, sorgu, dil parametreleri, azami yaş saat)
+    tr_params = "hl=tr&gl=TR&ceid=TR:tr"
+    en_params = "hl=en&gl=US&ceid=US:en"
+    official_web_queries = [
+        # 7A) Yurt İçi (Resmî Gazete / MASAK & T.C. İçişleri)
+        ("Resmî Gazete / MASAK Kararı (duyuru araması)", "Resmî Gazete / MASAK Kararı",
+         '(site:resmigazete.gov.tr OR site:masak.hazine.gov.tr) ("malvarlığının dondurulması" OR "mal varlığının dondurulması" OR "6415" OR "7262") when:7d',
+         tr_params, 168),
+        ("T.C. İçişleri Terör Arananlar (duyuru araması)", "T.C. İçişleri Terör Arananlar",
+         '(site:terorarananlar.pol.tr OR site:icisleri.gov.tr) ("terör arananlar" OR "kırmızı kategori" OR "turuncu kategori" OR "gri kategori" OR "malvarlığı dondurma") when:3d',
+         tr_params, 168),
+        # INTERPOL listesi GitHub IP'lerine kapalı: kısmi telafi olarak Türk basınında kırmızı bülten haberleri
+        ("INTERPOL Kırmızı Bülten (basın taraması — dolaylı)", INTERPOL_PRESS_AGENCY,
+         '("kırmızı bülten" OR "kırmızı bültenle aranan" OR "Interpol" OR "INTERPOL") ("yakalandı" OR "iade edildi" OR "Türkiye\'ye getirildi" OR "teslim edildi" OR "çıkarıldı") when:2d',
+         tr_params, 60),
+        # 7B) Yurt Dışı (NCA, AB Konseyi, ABD Hazine)
+        ("NCA (UK) Most Wanted (duyuru araması)", "NCA (UK) Most Wanted",
+         'site:nationalcrimeagency.gov.uk ("Turkish citizen" OR "Turkish national" OR "Turkey") ("most wanted" OR "arrested" OR "extradited" OR "smuggling" OR "fraud") when:7d',
+         en_params, 192),
+        ("AB Mali Yaptırımlar (AB Konseyi basın bülteni araması)", "EU Financial Sanctions",
+         'site:consilium.europa.eu/en/press/press-releases ("sanctions" OR "restrictive measures") ("Turkey" OR "Türkiye" OR "Turkish") when:7d',
+         en_params, 192),
+        ("US Treasury / OFAC Basın Duyuruları (duyuru araması)", "US Treasury (OFAC Press)",
+         'site:home.treasury.gov ("Turkey" OR "Türkiye" OR "Turkish" OR "Istanbul") ("sanctions" OR "OFAC") when:7d',
+         en_params, 192),
     ]
-    for agency_name, oq in tr_official_queries:
+    for status_name, agency_name, oq, lang_params, max_h in official_web_queries:
         try:
             encoded_q = urllib.parse.quote(oq)
-            feed = feedparser.parse(f"https://news.google.com/rss/search?q={encoded_q}&hl=tr&gl=TR&ceid=TR:tr")
-            for entry in feed.entries[:6]:
-                if not is_recent_entry(entry, max_hours=168):
+            entries, err = parse_feed_checked(f"https://news.google.com/rss/search?q={encoded_q}&{lang_params}")
+            if err:
+                warn_source(status_name, err)
+                continue
+            for entry in entries[:6]:
+                if not is_recent_entry(entry, max_hours=max_h):
                     continue
                 link = entry.get("link", "")
                 title = strip_source_suffix(clean_title(entry.get("title", "")))
                 oid = f"trv3_weboff_{link}"
-                if oid not in known_tr_ids and link not in seen_urls and title:
+                # Manuel yeniden gönderimde (seen_urls boş) duyuru kilidi atlanır: o günün duyuruları tekrar gelir
+                already_known = (oid in known_tr_ids) and not manual_run
+                if not already_known and link not in seen_urls and title:
                     known_tr_ids.add(oid)
                     web_official_candidates.append({
                         "channel": "official_web",
@@ -858,40 +1394,13 @@ def fetch_official_lists(seen_official_ids, seen_urls):
                         "snippet": extract_snippet(entry, title),
                         "link": link,
                         "extra": "",
+                        "_official_id": oid,
                     })
+            mark_source_ok(status_name, f"{len(entries)} sonuç")
         except Exception as e:
-            warn_source(agency_name, str(e)[:150])
+            warn_source(status_name, str(e)[:150])
 
-    # 7B) Yurt Dışı Resmi Duyurular (NCA, AB Konseyi, ABD Hazine)
-    intl_official_queries = [
-        ("NCA (UK) Most Wanted", 'site:nationalcrimeagency.gov.uk ("Turkish citizen" OR "Turkish national" OR "Turkey") ("most wanted" OR "arrested" OR "extradited" OR "smuggling" OR "fraud") when:7d'),
-        ("EU Financial Sanctions", 'site:consilium.europa.eu/en/press/press-releases ("sanctions" OR "restrictive measures") ("Turkey" OR "Türkiye" OR "Turkish") when:7d'),
-        ("US Treasury (OFAC Press)", 'site:home.treasury.gov ("Turkey" OR "Türkiye" OR "Turkish" OR "Istanbul") ("sanctions" OR "OFAC") when:7d'),
-    ]
-    for agency_name, oq in intl_official_queries:
-        try:
-            encoded_q = urllib.parse.quote(oq)
-            feed = feedparser.parse(f"https://news.google.com/rss/search?q={encoded_q}&hl=en&gl=US&ceid=US:en")
-            for entry in feed.entries[:6]:
-                if not is_recent_entry(entry, max_hours=192):
-                    continue
-                link = entry.get("link", "")
-                title = strip_source_suffix(clean_title(entry.get("title", "")))
-                oid = f"trv3_weboff_{link}"
-                if oid not in known_tr_ids and link not in seen_urls and title:
-                    known_tr_ids.add(oid)
-                    web_official_candidates.append({
-                        "channel": "official_web",
-                        "source": agency_name,
-                        "title": title,
-                        "snippet": extract_snippet(entry, title),
-                        "link": link,
-                        "extra": "",
-                    })
-        except Exception as e:
-            warn_source(agency_name, str(e)[:150])
-
-    saved_ids = ["baseline_tr_v3"] + sorted(known_tr_ids)
+    saved_ids = ["baseline_tr_v3"] + sorted(known_tr_ids - {"baseline_tr_v3"})
     return updates, web_official_candidates, saved_ids
 
 
@@ -947,15 +1456,25 @@ KESİN ELEME KURALLARI:
 1. YABANCI ŞAHIS ENGELİ: Havalimanında yakalanan isimsiz yabancı uyruklu yolcuları/turistleri ('Bahreyn'den gelen yabancı yolcu', 'Çinli yolcu' vb.) ve Türkiye ile doğrudan Türk vatandaşı veya Türk şirketi sanık bağı olmayan yabancı ülke vatandaşlarının davalarını (ör. Azerbaycan'da sadece Türkiye aktarmalı uçakla geldiği için yargılanan yabancılar, Rus/İran vatandaşları) KESİNLİKLE ELE.
 2. YURT DIŞI BASIN (channel: foreign): Yalnızca somut bir TÜRK VATANDAŞI, TÜRK ŞİRKETİ veya somut isimli bir TÜRK FİNANS KURULUŞU hakkında adli operasyon, tutuklama, yaptırım veya mali suç soruşturması varsa seç. Somut şirket/banka/şahıs ismi içermeyen genel jeopolitik yorumları ('ABD yaptırımları Türk bankalarını hedef alıyor' gibi soyut makaleleri) ve mali/organize suç boyutu olmayan bireysel adi suçları (ör. restoran önünde cinayete teşebbüs, bireysel kavga) KESİNLİKLE ELE.
 3. SOSYAL MEDYA (channel: social):
+   - Bir paylaşımı SEÇ, eğer (a) açık bir İSİM (şahıs, şirket, bahis sitesi/alan adı, fenomen/yayıncı, kripto/ödeme platformu, banka/ödeme kuruluşu, suç örgütü) içeriyorsa VE (b) şu somut risk türlerinden en az birini taşıyorsa:
+     (1) yeni adli/idari gelişme (gözaltı, tutuklama, iddianame, karar, yaptırım);
+     (2) isimli bir kişi/platform hakkında MASAK raporu, hesap blokesi veya el koyma İDDİASI;
+     (3) IBAN/hesap kiralama, POS tefeciliği veya yasa dışı bahis için aracı/hesap toplama İLANI ya da ağı ifşası;
+     (4) sızdırılan suç/terör/sahte ikamet LİSTESİ;
+     (5) isimli yasa dışı bahis sitesi reklamı/tanıtımı.
+   - İddia niteliğindeki (2)-(5) kayıtlarda "reason" alanı 'İDDİA:' ile başlasın (doğrulanmamış bilgi ayırt edilsin).
+   - ELE: bireysel tüketici şikayetleri; yalnızca görüş/eleştiri/çağrı içeren paylaşımlar (ör. 'Yasa dışı bahis reklamı ve karaborsa üzerinden kazanç sağlamak, Gs'ye serbest mi? Neden hiçbir yaptırım uygulanmıyor?' → ELE); eski davaların özet videoları ('X'in milyonları nereye gitti?'); dedikodu.
    - Sadece baş harf içeren rutin GBT/karakol haberlerini ('Şüpheli B.', 'V.S. GBT sorgusu' vb.) KESİNLİKLE ELE.
-   - Somut ve YENİ bir adli/idari gelişme (gözaltı, tutuklama, iddianame, soruşturma açılması, mahkeme kararı, MASAK/Resmî Gazete kararı, yaptırım) içermeyen paylaşımları KESİNLİKLE ELE: kişisel şikayet/eleştiri/çağrı tweetleri ('neden yaptırım uygulanmıyor?' gibi), eski davaları özetleyen 'X'in milyonları nereye gitti?' tarzı video/yorum içerikleri ve dedikodu niteliğindeki iddialar.
    - Açık bir şahıs, şirket, belediye, fenomen/yayıncı, yasa dışı bahis sitesi, kripto/finans platformu veya suç örgütü İSMİ içermeyen sıradan isimsiz Instagram/X ajans kopyalarını ('X ilde dolandırıcılık operasyonu: Y gözaltı' gibi zaten ulusal gazetelerde çıkan genel haber sayfası paylaşımlarını) KESİNLİKLE ELE. (Not: Ulusal Basın yani 'domestic' kanalındaki isimsiz emniyet operasyonları KALACAKTIR, bu kural sadece 'social' kanalı içindir.)
-4. GENEL GÜRÜLTÜ ENGELİ: Geçmiş yıllardaki kapanmış olayların belgesellerini, aktif adli işlem içermeyen siyasi polemikleri, rutin aylık/yıllık istatistik bültenlerini, deprem/orman yangını/trafik kazası haberlerini ve bireysel tüketici/fatura/aidat şikayetlerini KESİNLİKLE ELE.
+4. GENEL GÜRÜLTÜ ENGELİ: Geçmiş yıllardaki kapanmış olayların belgesellerini, aktif adli işlem içermeyen siyasi polemikleri, rutin aylık/yıllık istatistik bültenlerini ve il/ilçe bazlı dönem özetlerini ('X ilinde bir ayda 18 operasyon yapıldı: 27 tutuklama', 'kasım ayında 312 operasyon' gibi), deprem/orman yangını/trafik kazası haberlerini ve bireysel tüketici/fatura/aidat şikayetlerini KESİNLİKLE ELE.
+4b. ULUSAL BASIN (channel: domestic): Haber yalnızca sanık/avukat beyanı, savunma, talep, itiraz dilekçesi, duruşma erteleme, tahliye talebi, köşe yazısı/yorum içeriyorsa ve YENİ bir adli/idari işlem (gözaltı, tutuklama, yakalama, ele geçirme, iddianame, dava açılması, mahkeme kararı/hüküm, MASAK/Resmî Gazete kararı, el koyma, kayyım) içermiyorsa ELE. Mahkemenin verdiği HÜKÜM veya iddianamenin kabulü YENİ işlemdir, KALIR. Küçük ölçekli uyuşturucu/kaçakçılık yakalamaları da somut adli operasyondur, KALIR.
+4c. RESMİ DUYURU (channel: official_web): Kaynağı 'INTERPOL Kırmızı Bülten (basın üzerinden)' olan kayıt yalnızca TÜRK VATANDAŞI bir şahıs hakkında somut kırmızı bülten / yakalama / iade gelişmesi varsa seçilir; yabancı uyruklu kişilerin Türkiye'de yakalanması ELE.
 5. ÇIKTI KURALLARI:
    - "item_code": Seçtiğin kaydın başındaki KOD_XXXX değerini BİREBİR kopyala.
    - "entities": Metinde geçen şahıs, şirket, bahis sitesi veya örgüt adını yaz. İsim açıklanmamışsa (domestic operasyonlarda) hedef grubu kısaca belirtip '(İsim açıklanmadı)' ekle (ör. '19 Futbolcu ve 5 Hakem (İsim açıklanmadı)').
    - "clean_headline": Kayıt 'social' kanalındaysa uzun veya yarım kesilmiş paylaşım metnini en fazla 95 karakterlik düzgün, tam cümleli tek satır Türkçe haber başlığına dönüştür. Diğer kanallarda orijinal başlığı koru.
-   - "reason": Başlıkla birebir örtüşen 1 cümlelik net Türkçe uyum riski özeti yaz.
+   - "reason": Başlıkla birebir örtüşen 1 cümlelik net Türkçe uyum riski özeti yaz. Yabancı dildeki kayıtlarda özet Türkçe olsun.
+   - "sk_fit": Haberdeki fiil 38 kategoriden birinin tanımına DOĞRUDAN giriyorsa 'DOGRUDAN' yaz. Girmiyorsa (yasa dışı tıbbi işlem, adi cinayet, bireysel kavga, iş kazası, trafik vb.) 'ZAYIF' yaz; benzetmeyle kategori uydurma.
 
 MASAK KATEGORİLERİ:
 {MASAK_CATEGORIES_TEXT}
@@ -1006,6 +1525,12 @@ def process_batch_safely(client, batch, working_model):
                 item["raw_title"] = orig["title"]
                 item["link"] = orig["link"]
                 item["extra"] = orig["extra"]
+                # Ölçek kuralı (İP-5) için snippet taşınır; mailde gösterilmez
+                item["snippet"] = orig.get("snippet", "")
+                if orig.get("platform"):
+                    item["platform"] = orig["platform"]
+                if orig.get("_official_id"):
+                    item["_official_id"] = orig["_official_id"]
                 item["is_high_priority"] = compute_high_priority(item)
                 batch_results.append(item)
 
@@ -1047,6 +1572,7 @@ GÖREVLERİN:
    - Yabancı uyruklu isimsiz yolcuları ve Türkiye vatandaşı / Türkiye şirketi sanığı bulunmayan yabancı ülke haberlerini,
    - Somut kurum/şahıs adı içermeyen genel yorum yazılarını,
    - Sosyal medyada (channel: social) somut şahıs, şirket, bahis sitesi veya örgüt adı içermeyen (sadece baş harf 'V.S.', 'Şüpheli B.' veya isimsiz genel operasyon tekrarı olan) kayıtları ÇIKAR.
+   (Not: Bu adım içerik süzgeci değildir. Özeti 'İDDİA:' ile başlayan isimli sosyal medya kayıtlarını sırf iddia oldukları için ÇIKARMA.)
 
 SON 15 GÜNDE ZATEN RAPORLANAN VAKALAR:
 {past_text}
@@ -1069,7 +1595,37 @@ Yalnızca raporda KALMASI GEREKEN kayıtların kodlarını keep_ids listesinde d
     return kept
 
 
-def analyze_all_items(all_items, past_events):
+def apply_post_analysis_filters(results):
+    """Gemini sonrası Python güvenlik ağı (deterministik kurallar). Atılan kayıtlar loglanır, maile basılmaz;
+    analiz başarılı olduğu için URL'leri 'görüldü' sayılır."""
+    kept = []
+    for r in results:
+        ch = r.get("channel")
+        titles = [r.get("title", ""), r.get("raw_title", "")]
+        drop_reason = None
+        if is_weak_sk_fit(r):
+            drop_reason = "zorlama SK sınıflandırması (sk_fit=ZAYIF)"
+        elif ch in ("domestic", "social") and any(is_statistics_summary(t) for t in titles):
+            drop_reason = "dönemsel istatistik özeti"
+        elif ch == "domestic" and not r.get("is_high_priority") and any(is_no_new_stage(t) for t in titles):
+            drop_reason = "yeni adli aşama yok (yalnız avukat/sanık talebi)"
+        elif ch == "social" and is_unnamed_social(r):
+            drop_reason = "sosyal medyada isim yok"
+        if drop_reason:
+            print(f"Analiz sonrası elendi ({drop_reason}): {str(r.get('title', ''))[:90]}")
+            continue
+        kept.append(r)
+    return kept
+
+
+def count_by_channel(items):
+    counts = {}
+    for it in items:
+        counts[it.get("channel", "?")] = counts.get(it.get("channel", "?"), 0) + 1
+    return counts
+
+
+def analyze_all_items(all_items, past_events, funnel=None):
     if not all_items:
         return []
 
@@ -1087,6 +1643,16 @@ def analyze_all_items(all_items, past_events):
         batch = all_items[i:i + batch_size]
         batch_res, working_model = process_batch_safely(client, batch, working_model)
         results.extend(batch_res)
+
+    if funnel is not None:
+        funnel["ai"] = count_by_channel(results)
+        social_ai = {}
+        for r in results:
+            if r.get("channel") == "social":
+                social_ai[r.get("platform", "Diğer")] = social_ai.get(r.get("platform", "Diğer"), 0) + 1
+        print(f"Sosyal medya AI seçimi (platform bazında): {social_ai}")
+
+    results = apply_post_analysis_filters(results)
 
     failed = [c for c in all_items if c.get("_analysis_failed")]
     if failed:
@@ -1110,6 +1676,45 @@ def is_official_freeze_news(item):
     return bool(freeze and official)
 
 
+def is_interpol_news(item):
+    """Basında çıkan 'kırmızı bültenle aranan ... yakalandı / iade edildi' haberleri 2. bölüme taşınır."""
+    text = tr_lower(f"{item.get('title', '')} {item.get('reason', '')}")
+    notice = re.search(r"kırmızı bülten|interpol", text)
+    action = re.search(r"yakalan|iade edil|getirildi|teslim edildi", text)
+    return bool(notice and action)
+
+
+def esc(value):
+    """HTML hücre/öznitelik kaçışı (başlık/özet kayması ve bozuk href'i önler)."""
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def short_failure(detail):
+    """Uyarı ayrıntısının 2. bölümde gösterilecek kısa hâli (ör. 'HTTP 403')."""
+    d = str(detail or "")
+    d = d.split(" — ")[0].split(". ")[0]
+    return d[:70] + ("…" if len(d) > 70 else "")
+
+
+def official_source_status_html():
+    """2. bölüm için dürüst kaynak durumu: yalnız bu çalışmada GERÇEKTEN başarılı olanlar 'kontrol edildi' sayılır."""
+    ok = [n for n in OFFICIAL_SOURCE_NAMES if n in SOURCE_OK]
+    failed = [n for n in OFFICIAL_SOURCE_NAMES if n in SOURCE_FAILED]
+    unknown = [n for n in OFFICIAL_SOURCE_NAMES if n not in SOURCE_OK and n not in SOURCE_FAILED]
+    parts = []
+    if ok:
+        parts.append("<strong>Bugün başarıyla kontrol edilen kaynaklar:</strong> " + esc(", ".join(ok)) + ".")
+    else:
+        parts.append("<strong>Bugün başarıyla kontrol edilebilen resmi kaynak yok.</strong>")
+    if failed or unknown:
+        items = [f"{n} ({short_failure(SOURCE_FAILED[n])})" for n in failed] + [f"{n} (durumu belirsiz)" for n in unknown]
+        parts.append(
+            "<strong>Kontrol EDİLEMEYEN kaynaklar:</strong> " + esc(", ".join(items))
+            + " — ayrıntı raporun başındaki uyarı kutusunda."
+        )
+    return parts
+
+
 def build_email_html(findings, official_updates, stats):
     today_str = datetime.now(TR_TZ).strftime("%d.%m.%Y")
 
@@ -1121,21 +1726,21 @@ def build_email_html(findings, official_updates, stats):
     def make_news_rows(items, badge_color):
         rows = ""
         for item in items:
-            extra_html = f"<br><small style='color:#00695c; font-weight:bold;'>{item['extra']}</small>" if item.get("extra") else ""
+            extra_html = f"<br><small style='color:#00695c; font-weight:bold;'>{esc(item['extra'])}</small>" if item.get("extra") else ""
             rows += f"""
             <tr>
                 <td style="padding:10px; border:1px solid #ddd; white-space:nowrap; vertical-align:top;">
                     <span style="background:{badge_color}; color:#fff; padding:3px 7px; border-radius:4px; font-weight:bold; font-size:12px;">
-                        {item['sk_code']}
+                        {esc(item.get('sk_code'))}
                     </span><br>
-                    <small style="color:#555;">{item['sk_name']}</small>
+                    <small style="color:#555;">{esc(item.get('sk_name'))}</small>
                 </td>
                 <td style="padding:10px; border:1px solid #ddd; vertical-align:top;">
-                    <strong>{item['entities']}</strong>
+                    <strong>{esc(item.get('entities'))}</strong>
                 </td>
                 <td style="padding:10px; border:1px solid #ddd; vertical-align:top;">
-                    <a href="{item['link']}" style="color:#0056b3; text-decoration:none; font-weight:bold;">{item['title']}</a><br>
-                    <small style="color:#555;">Kaynak: {item['source']} — {item['reason']}</small>{extra_html}
+                    <a href="{esc(item.get('link'))}" style="color:#0056b3; text-decoration:none; font-weight:bold;">{esc(item.get('title'))}</a><br>
+                    <small style="color:#555;">Kaynak: {esc(item.get('source'))} — {esc(item.get('reason'))}</small>{extra_html}
                 </td>
             </tr>
             """
@@ -1168,6 +1773,7 @@ def build_email_html(findings, official_updates, stats):
         """
 
     def render_official_section():
+        status_parts = official_source_status_html()
         if official_updates:
             off_rows = ""
             for u in official_updates:
@@ -1175,22 +1781,22 @@ def build_email_html(findings, official_updates, stats):
                 <tr>
                     <td style="padding:10px; border:1px solid #ddd; white-space:nowrap; vertical-align:top;">
                         <span style="background:#4a148c; color:#fff; padding:3px 7px; border-radius:4px; font-weight:bold; font-size:11px;">
-                            {u['agency']}
+                            {esc(u.get('agency'))}
                         </span><br>
-                        <small style="color:#6a1b9a; font-weight:bold;">{u['status']}</small>
+                        <small style="color:#6a1b9a; font-weight:bold;">{esc(u.get('status'))}</small>
                     </td>
                     <td style="padding:10px; border:1px solid #ddd; vertical-align:top;">
-                        <strong>{u['entity']}</strong>
+                        <strong>{esc(u.get('entity'))}</strong>
                     </td>
                     <td style="padding:10px; border:1px solid #ddd; vertical-align:top;">
-                        <a href="{u['link']}" style="color:#0056b3; text-decoration:none; font-weight:bold;">Resmi Kayıt / Duyuru Bağlantısı</a><br>
-                        <small style="color:#555;">{u['detail']}</small>
+                        <a href="{esc(u.get('link'))}" style="color:#0056b3; text-decoration:none; font-weight:bold;">Resmi Kayıt / Duyuru Bağlantısı</a><br>
+                        <small style="color:#555;">{esc(u.get('detail'))}</small>
                     </td>
                 </tr>
                 """
             return f"""
             <h3 style="color:#4a148c; border-bottom:2px solid #4a148c; padding-bottom:5px; margin-top:25px;">
-                2. Resmi Kurum Arananlar &amp; Yaptırım Listeleri — Türk Vatandaşı / Türkiye Şirketi ({len(official_updates)} Yeni Güncelleme)
+                2. Resmi Kurum Arananlar &amp; Yaptırım Listeleri — Türk Vatandaşı / Türkiye Şirketi ({len(official_updates)} Kayıt)
             </h3>
             <table style="border-collapse:collapse; width:100%; font-size:13px; margin-bottom:20px;">
                 <thead>
@@ -1202,13 +1808,15 @@ def build_email_html(findings, official_updates, stats):
                 </thead>
                 <tbody>{off_rows}</tbody>
             </table>
+            <div style="font-size:11px; color:#555; margin:-12px 0 20px 0;">{"<br>".join(status_parts)}</div>
             """
-        return """
+        return f"""
         <h3 style="color:#4a148c; border-bottom:2px solid #4a148c; padding-bottom:5px; margin-top:25px;">
-            2. Resmi Kurum Arananlar &amp; Yaptırım Listeleri — Türk Vatandaşı / Türkiye Şirketi (0 Yeni Güncelleme)
+            2. Resmi Kurum Arananlar &amp; Yaptırım Listeleri — Türk Vatandaşı / Türkiye Şirketi (0 Kayıt)
         </h3>
         <div style="background:#f3e5f5; border-left:4px solid #4a148c; padding:10px 14px; font-size:13px; color:#333; margin-bottom:20px;">
-            Resmî Gazete / MASAK Malvarlığı Dondurma Kararları, T.C. İçişleri Terör Arananlar, FBI Wanted, INTERPOL (Red &amp; UN Notices), BM Güvenlik Konseyi, OFAC SDN, UK Sanctions, NCA Most Wanted, AB Mali Yaptırımlar ve Kanada Sanctions listeleri kontrol edildi (erişilemeyen kaynaklar varsa raporun başında uyarı olarak listelenir); son 24 saatte Türk vatandaşı veya Türkiye merkezli kuruluş bağlantılı <strong>yeni bir kayıt eklenmedi.</strong>
+            {status_parts[0]} Son 24 saatte Türk vatandaşı veya Türkiye merkezli kuruluş bağlantılı <strong>yeni bir kayıt tespit edilmedi.</strong>
+            {"<br>" + "<br>".join(status_parts[1:]) if len(status_parts) > 1 else ""}
         </div>
         """
 
@@ -1232,7 +1840,7 @@ def build_email_html(findings, official_updates, stats):
             "#fdecea",
             domestic_high,
             "#c62828",
-            "Son 24 saatte ulusal basında yüksek öncelikli (yasa dışı bahis, kara para, MASAK, terör finansmanı, yüksek hacimli vurgun) yeni bir vaka tespit edilmedi.",
+            f"Ulusal basın tarandı; son 24 saatte yüksek öncelikli (yasa dışı bahis, kara para, MASAK, terör finansmanı, {HP_MIN_PROVINCES}+ ilde eşzamanlı operasyon, {HP_MIN_DETAINEES}+ gözaltı, {HP_MIN_TRY_MILLION} milyon TL üzeri vurgun veya haraç/silahlı organize suç örgütü) yeni bir vaka tespit edilmedi.",
         )
         + render_official_section()
         + render_fixed_news_section(
@@ -1275,6 +1883,7 @@ def build_email_html(findings, official_updates, stats):
             Sosyal Medya/Platform: <strong>{stats['social']}</strong> |
             Resmi Liste (TR) Yeni Kayıt: <strong>{len(official_updates)}</strong> |
             Net Raporlanan Risk: <strong>{len(findings) + len(official_updates)}</strong>
+            {f'<br><span style="font-size:12px; color:#555;">Huni (aday → ön-eleme sonrası → AI seçimi → rapor): {esc(stats["funnel_text"])}</span>' if stats.get("funnel_text") else ""}
         </div>
         {body_sections}
         <hr style="margin-top:30px; border:none; border-top:1px solid #eee;">
@@ -1302,6 +1911,25 @@ def send_email(html_content, total_count):
     print(f"E-posta başarıyla gönderildi -> {', '.join(recipients)}")
 
 
+def merge_official_today(seen_data, today_iso, structural_updates):
+    """Manuel yeniden gönderim desteği: o gün raporlanan yapısal resmi liste kayıtları (OFAC/BM/FBI/UK/
+    INTERPOL/Kanada) hafızada tutulur; aynı gün manuel çalışmada tekrar basılır. Ertesi gün sıfırlanır."""
+    stored = seen_data.get("official_today") or {}
+    stored_updates = stored.get("updates", []) if stored.get("date") == today_iso else []
+    merged = []
+    seen_keys = set()
+    for u in stored_updates + structural_updates:
+        key = (u.get("agency"), u.get("entity"))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        merged.append(u)
+    seen_data["official_today"] = {"date": today_iso, "updates": merged}
+    if IS_MANUAL_RUN:
+        return merged
+    return structural_updates
+
+
 def main():
     seen_data = load_seen()
     today_iso = datetime.now(TR_TZ).strftime("%Y-%m-%d")
@@ -1318,9 +1946,10 @@ def main():
     domestic = fetch_domestic_news(seen_urls)
     foreign = fetch_foreign_news(seen_urls)
     social = fetch_social_media(seen_urls)
-    official_updates, web_official_candidates, updated_official_ids = fetch_official_lists(
-        seen_data["official_ids"], seen_urls
+    structural_updates, web_official_candidates, updated_official_ids = fetch_official_lists(
+        seen_data["official_ids"], seen_urls, manual_run=IS_MANUAL_RUN
     )
+    official_updates = list(merge_official_today(seen_data, today_iso, structural_updates))
 
     raw_all_candidates = domestic + foreign + social + web_official_candidates
     filtered_candidates = pre_deduplicate_candidates(raw_all_candidates, past_events)
@@ -1331,20 +1960,50 @@ def main():
         "social": len(social),
     }
 
-    all_findings = analyze_all_items(filtered_candidates, past_events)
+    funnel = {}
+    all_findings = analyze_all_items(filtered_candidates, past_events, funnel)
 
     news_findings = []
+    reported_by_channel = {}
     for f in all_findings:
-        if f["channel"] == "official_web" or is_official_freeze_news(f):
+        reported_by_channel[f["channel"]] = reported_by_channel.get(f["channel"], 0) + 1
+        moved_agency = None
+        if f["channel"] == "official_web":
+            moved_agency = f["source"]
+        elif is_official_freeze_news(f):
+            moved_agency = f["source"]
+        elif is_interpol_news(f):
+            moved_agency = INTERPOL_PRESS_AGENCY
+        if moved_agency:
+            detail = f["reason"]
+            if f["channel"] != "official_web" or moved_agency == INTERPOL_PRESS_AGENCY:
+                detail = f"{f['reason']} (Kaynak: {f['source']})"
             official_updates.append({
-                "agency": f["source"],
+                "agency": moved_agency,
                 "status": "RESMİ DUYURU / KARAR",
                 "entity": f["entities"] if "İsim açıklanmadı" not in f["entities"] else f["title"],
-                "detail": f["reason"],
+                "detail": detail,
                 "link": f["link"],
             })
         else:
             news_findings.append(f)
+
+    # Kanal bazında huni: aday -> ön-eleme sonrası -> AI seçimi -> rapor (kuralın sertliği her gün görünür)
+    raw_counts = count_by_channel(raw_all_candidates)
+    pre_counts = count_by_channel(filtered_candidates)
+    ai_counts = funnel.get("ai", {})
+    funnel_parts = []
+    for ch, label in (("domestic", "Ulusal"), ("foreign", "Yurt Dışı"), ("social", "Sosyal"), ("official_web", "Resmi Duyuru")):
+        funnel_parts.append(
+            f"{label}: {raw_counts.get(ch, 0)} → {pre_counts.get(ch, 0)} → {ai_counts.get(ch, 0)} → {reported_by_channel.get(ch, 0)}"
+        )
+    stats["funnel_text"] = " | ".join(funnel_parts)
+    print(f"Huni -> {stats['funnel_text']}")
+    social_platforms = {}
+    for c in raw_all_candidates:
+        if c.get("channel") == "social":
+            social_platforms[c.get("platform", "Diğer")] = social_platforms.get(c.get("platform", "Diğer"), 0) + 1
+    print(f"Sosyal medya adayları (platform bazında): {social_platforms}")
 
     total_reported = len(news_findings) + len(official_updates)
     print(
@@ -1357,7 +2016,11 @@ def main():
     seen_data["urls"].extend(
         [c["link"] for c in raw_all_candidates if c.get("link") and not c.get("_analysis_failed")]
     )
-    seen_data["official_ids"] = updated_official_ids
+    # Analiz edilemeyen resmi duyurular kalıcı olarak kaybolmasın: ID'leri kaydedilmez, ertesi gün tekrar denenir
+    failed_official_ids = {
+        c.get("_official_id") for c in web_official_candidates if c.get("_analysis_failed") and c.get("_official_id")
+    }
+    seen_data["official_ids"] = [x for x in updated_official_ids if x not in failed_official_ids]
     todays_events = [
         {
             "date": today_iso,
