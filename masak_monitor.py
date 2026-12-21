@@ -56,7 +56,9 @@ EXCLUDED_FOREIGN_DOMAINS = TARGET_DOMAINS + [
     "anews.com.tr", "yenisafak.com", "turkiyetoday.com", "ssbulten.com.tr",
     "turkishminute.com", "nordicmonitor.com", "bianet.org", "duvarenglish.com",
     "paturkey.com", "trt.net.tr", "gazeteduvar.com.tr", "yeniakit.com.tr",
-    "star.com.tr", "aksam.com.tr"
+    "star.com.tr", "aksam.com.tr",
+    # Türkiye merkezli teknoloji/haber siteleri (yurt dışı basın sayılmaz)
+    "shiftdelete.net", "webtekno.com", "donanimhaber.com", "chip.com.tr", "log.com.tr"
 ]
 
 HIGH_PRIORITY_CODES = {
@@ -262,6 +264,9 @@ SOCIAL_GOOGLE_QUERIES = [
     ("Ekşi Sözlük / Şikayetvar", '(site:eksisozluk.com OR site:sikayetvar.com) ("yasa dışı bahis" OR "yasadışı bahis" OR "hesap kiralama" OR "IBAN kiralama" OR "hesabım kiralandı" OR "POS tefeciliği" OR "MASAK bloke") when:2d'),
 ]
 
+# Reddit, GitHub Actions IP'lerinden gelen istekleri her gün HTTP 403 ile reddediyor (17-21.12.2026 raporları).
+# Bu yüzden Reddit taraması kapalı; tekrar açmak için REDDIT_ENABLED = True yapın.
+REDDIT_ENABLED = False
 REDDIT_SEARCH_TERMS = [
     "yasa dışı bahis",
     "MASAK kara para",
@@ -423,6 +428,15 @@ def domain_matches(url_str, domain_list):
     if not host:
         host = url_str.lower()
     return any(host == d or host.endswith("." + d) for d in domain_list)
+
+
+def official_sk_name(code, fallback=""):
+    """SK kodunun resmi adını MASAK_CATEGORIES_TEXT tablosundan döndürür (Gemini'nin karıştırdığı adları düzeltir)."""
+    for line in MASAK_CATEGORIES_TEXT.strip().splitlines():
+        k, _, name = line.partition(":")
+        if k.strip() == code:
+            return name.strip()
+    return fallback
 
 
 def normalize_sk_code(code):
@@ -794,6 +808,8 @@ def fetch_social_media(seen_urls):
     report_channel_feed_health("Google News – Sosyal Medya Aramaları", len(SOCIAL_GOOGLE_QUERIES), feed_errors)
 
     reddit_errors = []
+    if not REDDIT_ENABLED:
+        return candidates
     for term in REDDIT_SEARCH_TERMS:
         try:
             q = urllib.parse.quote(term)
@@ -1282,7 +1298,7 @@ def fetch_official_lists(seen_official_ids, seen_urls, manual_run=False):
                             "agency": "OFAC SDN Yaptırım Listesi (TR)",
                             "status": "YENİ EKLENDİ",
                             "entity": sdn_name,
-                            "detail": f"Tür: {sdn_type} | Program: {program}{addr_note} — {remarks[:180]}",
+                            "detail": f"Tür: {'Gerçek kişi' if sdn_type.lower() == 'individual' else ('Kuruluş' if sdn_type in ('', '-0-') else sdn_type)} | Program: {program}{addr_note} — {remarks[:180]}",
                             "link": "https://sanctionssearch.ofac.treas.gov/",
                         })
             mark_source_ok("OFAC SDN")
@@ -1453,7 +1469,7 @@ Sen bir Ödeme ve Elektronik Para Kuruluşunda (Paycell) çalışan kıdemli MAS
 Aşağıdaki ulusal haber, yurt dışı haber, sosyal medya ve resmi duyuru kayıtlarını incele. Amacımız müşteri kabul (KYC), yaptırım taraması ve şüpheli işlem (ŞİB) süreçlerinde risk teşkil eden; hakkında güncel adli operasyon, gözaltı, tutuklama, iddianame, soruşturma, MASAK raporu, malvarlığı dondurma, yaptırım listesine eklenme, sızdırılan suç/terör/sahte ikamet listeleri, yasa dışı bahis/POS tefeciliği/hesap kiralama şebekesi bulunan TÜRK VATANDAŞLARINI, TÜRKİYE MERKEZLİ ŞİRKETLERİ ve TÜRKİYE İÇİ SUÇ AĞLARINI tespit etmektir.
 
 KESİN ELEME KURALLARI:
-1. YABANCI ŞAHIS ENGELİ: Havalimanında yakalanan isimsiz yabancı uyruklu yolcuları/turistleri ('Bahreyn'den gelen yabancı yolcu', 'Çinli yolcu' vb.) ve Türkiye ile doğrudan Türk vatandaşı veya Türk şirketi sanık bağı olmayan yabancı ülke vatandaşlarının davalarını (ör. Azerbaycan'da sadece Türkiye aktarmalı uçakla geldiği için yargılanan yabancılar, Rus/İran vatandaşları) KESİNLİKLE ELE.
+1. YABANCI ŞAHIS ENGELİ: Havalimanında yakalanan isimsiz yabancı uyruklu yolcuları/turistleri ('Bahreyn'den gelen yabancı yolcu', 'Çinli yolcu' vb.) ve Türkiye ile doğrudan Türk vatandaşı veya Türk şirketi sanık bağı olmayan yabancı ülke vatandaşlarının davalarını (ör. Azerbaycan'da sadece Türkiye aktarmalı uçakla geldiği için yargılanan yabancılar, Rus/İran vatandaşları) KESİNLİKLE ELE. Ulusal basında çıkan ama olayı TAMAMEN YURT DIŞINDA geçen ve Türk vatandaşı/Türk şirketi içermeyen haberleri (ör. başka ülkelerde kaçak sigara balonları, yabancı ülke operasyonları) da ELE.
 2. YURT DIŞI BASIN (channel: foreign): Yalnızca somut bir TÜRK VATANDAŞI, TÜRK ŞİRKETİ veya somut isimli bir TÜRK FİNANS KURULUŞU hakkında adli operasyon, tutuklama, yaptırım veya mali suç soruşturması varsa seç. Somut şirket/banka/şahıs ismi içermeyen genel jeopolitik yorumları ('ABD yaptırımları Türk bankalarını hedef alıyor' gibi soyut makaleleri) ve mali/organize suç boyutu olmayan bireysel adi suçları (ör. restoran önünde cinayete teşebbüs, bireysel kavga) KESİNLİKLE ELE.
 3. SOSYAL MEDYA (channel: social):
    - Bir paylaşımı SEÇ, eğer (a) açık bir İSİM (şahıs, şirket, bahis sitesi/alan adı, fenomen/yayıncı, kripto/ödeme platformu, banka/ödeme kuruluşu, suç örgütü) içeriyorsa VE (b) şu somut risk türlerinden en az birini taşıyorsa:
@@ -1513,6 +1529,7 @@ def process_batch_safely(client, batch, working_model):
             orig = code_map.get(raw_code)
             if orig:
                 item["sk_code"] = normalize_sk_code(item.get("sk_code"))
+                item["sk_name"] = official_sk_name(item["sk_code"], item.get("sk_name", ""))
                 display_title = orig["title"]
                 if orig["channel"] == "social" and item.get("clean_headline"):
                     cleaned_hl = clean_title(item["clean_headline"])
@@ -1854,7 +1871,7 @@ def build_email_html(findings, official_updates, stats):
         )
         + render_fixed_news_section(
             4,
-            "Sosyal Medya &amp; Çevrim İçi Platformlar (X, Reddit, YouTube, TikTok, Instagram, Şikayetvar, Ekşi)",
+            "Sosyal Medya &amp; Çevrim İçi Platformlar (X, YouTube, TikTok, Instagram, Şikayetvar, Ekşi)",
             "#e65100",
             "#fff3e0",
             social_items,
@@ -1888,7 +1905,7 @@ def build_email_html(findings, official_updates, stats):
         {body_sections}
         <hr style="margin-top:30px; border:none; border-top:1px solid #eee;">
         <p style="font-size:11px; color:#888;">
-            Kapsam: Ulusal Haber ve Ekonomi Basını, Yurt Dışı Basın (TR Bağlantılı), Sosyal Medya (X, Instagram, TikTok, YouTube, LinkedIn, Reddit, Şikayetvar, Ekşi Sözlük) ve Resmi Listeler — Yalnızca Türk Vatandaşı / Türkiye Şirketi Bağlantılı (Resmî Gazete/MASAK, T.C. İçişleri, FBI, INTERPOL, BM, OFAC, UK/NCA, AB, Kanada).
+            Kapsam: Ulusal Haber ve Ekonomi Basını, Yurt Dışı Basın (TR Bağlantılı), Sosyal Medya (X, Instagram, TikTok, YouTube, LinkedIn, Şikayetvar, Ekşi Sözlük) ve Resmi Listeler — Yalnızca Türk Vatandaşı / Türkiye Şirketi Bağlantılı (Resmî Gazete/MASAK, T.C. İçişleri, FBI, INTERPOL, BM, OFAC, UK/NCA, AB, Kanada).
         </p>
     </body>
     </html>
@@ -1964,6 +1981,7 @@ def main():
     all_findings = analyze_all_items(filtered_candidates, past_events, funnel)
 
     news_findings = []
+    moved_findings = []
     reported_by_channel = {}
     for f in all_findings:
         reported_by_channel[f["channel"]] = reported_by_channel.get(f["channel"], 0) + 1
@@ -1985,6 +2003,7 @@ def main():
                 "detail": detail,
                 "link": f["link"],
             })
+            moved_findings.append(f)
         else:
             news_findings.append(f)
 
@@ -2027,7 +2046,7 @@ def main():
             "entities": f["entities"],
             "title": f.get("raw_title") or f["title"],
         }
-        for f in news_findings
+        for f in news_findings + moved_findings
     ]
     seen_data["recent_events"] = past_events + todays_events
     save_seen(seen_data)
