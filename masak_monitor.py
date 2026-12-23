@@ -406,9 +406,20 @@ def clean_title(text):
     return text
 
 
+# Haber sitelerinin başlığa eklediği kuyruklar ("- Güncel Haberler", "| Video videosunu izle | Son Dakika Haberleri" ...)
+TITLE_TAIL_RE = re.compile(
+    r"(?:\s*[|\-–]\s*(?:video videosunu izle|son dakika haberleri|güncel haberler|yerel haberler|"
+    r"magazin haberleri|son dakika|haberler))+\s*$"
+    r"|\s+(?:İhlas Haber Ajansı|IHA)\s*$",
+    re.IGNORECASE,
+)
+
+
 def strip_source_suffix(title):
     parts = title.rsplit(" - ", 1)
-    return parts[0].strip() if len(parts) == 2 and len(parts[1]) < 45 else title
+    out = parts[0].strip() if len(parts) == 2 and len(parts[1]) < 45 else title
+    cleaned = TITLE_TAIL_RE.sub("", out).strip()
+    return cleaned if len(cleaned) >= 15 else out
 
 
 def extract_snippet(entry, clean_headline):
@@ -1986,6 +1997,13 @@ def main():
     for f in all_findings:
         reported_by_channel[f["channel"]] = reported_by_channel.get(f["channel"], 0) + 1
         moved_agency = None
+        if f["channel"] == "official_web" and f["source"] == INTERPOL_PRESS_AGENCY and not is_interpol_news(
+            {"title": f.get("raw_title") or f.get("title", "")}
+        ):
+            # Kırmızı bülten aramasından gelen ama başlığında kırmızı bülten/INTERPOL geçmeyen haber
+            # (ör. 23.12 'DHKP/C operasyonu') 2. bölüme değil, normal ulusal basın akışına girer.
+            f["channel"] = "domestic"
+            f["is_high_priority"] = compute_high_priority(f)
         if f["channel"] == "official_web":
             moved_agency = f["source"]
         elif is_official_freeze_news(f):
