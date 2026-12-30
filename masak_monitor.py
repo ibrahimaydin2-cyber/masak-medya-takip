@@ -5,6 +5,7 @@ import json
 import os
 import re
 import smtplib
+import socket
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -23,11 +24,22 @@ SMTP_USER = os.environ["SMTP_USER"]
 SMTP_PASSWORD = os.environ["SMTP_PASSWORD"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-# Manuel "Run workflow" ile tetiklendiyse son 24 saatlik haberleri baştan tarar
-IS_MANUAL_RUN = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+# Tetikleyici türü:
+#  - schedule                        -> GitHub zamanlayıcısı (yedek; yoğunlukta saatlerce gecikebilir)
+#  - workflow_dispatch + zamanli=true -> dış zamanlayıcı (cron-job.org vb.), normal günlük çalışma gibi davranır
+#  - workflow_dispatch (elle)        -> manuel test: son 24 saatlik haberleri baştan tarar
+GITHUB_EVENT = os.environ.get("GITHUB_EVENT_NAME", "")
+IS_EXTERNAL_SCHEDULED = GITHUB_EVENT == "workflow_dispatch" and os.environ.get("ZAMANLI_TETIK", "").strip().lower() == "true"
+IS_MANUAL_RUN = GITHUB_EVENT == "workflow_dispatch" and not IS_EXTERNAL_SCHEDULED
 
 SEEN_FILE = "seen_news.json"
 TR_TZ = timezone(timedelta(hours=3))
+RUN_STARTED = datetime.now(TR_TZ)
+# Bu saatten (TSİ) sonra başlayan günlük çalışmalarda mailde "geç üretildi" notu gösterilir
+LATE_RUN_HOUR = 10
+# Takılan bağlantı tüm çalışmayı kilitlemesin (feedparser/urllib varsayılan olarak sonsuz bekler)
+socket.setdefaulttimeout(45)
+GEMINI_TIMEOUT_MS = 180_000
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -109,6 +121,12 @@ OFFICIAL_SOURCE_NAMES = [
 
 INTERPOL_MANUAL_URL = "https://www.interpol.int/How-we-work/Notices/Red-Notices/View-Red-Notices"
 INTERPOL_PRESS_AGENCY = "INTERPOL Kırmızı Bülten (basın üzerinden)"
+FREEZE_PRESS_AGENCY = "Resmî Gazete / Mal Varlığı Dondurma (basın üzerinden)"
+
+
+def resmi_gazete_issue_url(day):
+    """Resmî Gazete günlük sayı fihristi (ör. .../eskiler/2026/12/20261226.htm)."""
+    return f"https://www.resmigazete.gov.tr/eskiler/{day:%Y}/{day:%m}/{day:%Y%m%d}.htm"
 
 
 def warn_source(name, detail):
@@ -127,7 +145,32 @@ def mark_source_ok(name, note=""):
     SOURCE_OK[name] = note
 
 
+# Google News geçici erişim sınırı (HTTP 429 veya "sorry" sayfasına 302 yönlendirme) için tekrar deneme.
+# Toplam bütçe sınırlı: Google uzun süre engellerse çalışma dakikalarca uzamasın.
+FEED_RETRY_WAIT_SEC = 20
+FEED_RETRY_BUDGET = [8]
+
+
+def is_rate_limited_feed_error(err):
+    e = str(err or "")
+    return "HTTP 429" in e or "HTTP 302" in e or "HTTP 503" in e
+
+
 def parse_feed_checked(url):
+    """parse_feed_once + Google geçici sınırında (429/302/503) bekleyip bir kez tekrar dener."""
+    entries, err = parse_feed_once(url)
+    if err and is_rate_limited_feed_error(err) and FEED_RETRY_BUDGET[0] > 0:
+        FEED_RETRY_BUDGET[0] -= 1
+        print(f"Google geçici sınır ({err[:40]}); {FEED_RETRY_WAIT_SEC} sn sonra tekrar deneniyor...")
+        time.sleep(FEED_RETRY_WAIT_SEC)
+        entries, err = parse_feed_once(url)
+    if err and is_rate_limited_feed_error(err):
+        code = re.search(r"HTTP \d+", err).group(0)
+        err = f"{code} (Google geçici erişim sınırı)"
+    return entries, err
+
+
+def parse_feed_once(url):
     """feedparser.parse sarmalayıcısı. (girdiler, hata_metni) döndürür; hata yoksa hata_metni None.
     HTTP 200 + 0 girdi normaldir ("taradı, sonuç yok"); HTTP 4xx/5xx veya ayrıştırılamayan boş yanıt hatadır."""
     try:
@@ -415,11 +458,31 @@ TITLE_TAIL_RE = re.compile(
 )
 
 
+# Başlık başındaki gürültü: "SON DAKİKA... ", "SON DAKİKA | ", "Isparta Haberleri - "
+TITLE_HEAD_RE = re.compile(
+    r"^\s*(?:son\s+dak[iİIı]ka(?:\s+haber(?:i|leri)?)?\s*[|.…!:\-–]*\s*)+"
+    r"|^\s*[A-ZÇĞİÖŞÜ][a-zçğıöşü]+\s+Haberleri\s*[-–|]\s*",
+    re.IGNORECASE,
+)
+
+
 def strip_source_suffix(title):
     parts = title.rsplit(" - ", 1)
     out = parts[0].strip() if len(parts) == 2 and len(parts[1]) < 45 else title
     cleaned = TITLE_TAIL_RE.sub("", out).strip()
+    cleaned_head = TITLE_HEAD_RE.sub("", cleaned).strip()
+    if len(cleaned_head) >= 15:
+        cleaned = cleaned_head
     return cleaned if len(cleaned) >= 15 else out
+
+
+def display_title(title, limit=170):
+    """Mailde çok uzun (alt başlıkları birleşmiş) başlıkları kelime sınırında kısaltır."""
+    t = str(title or "")
+    if len(t) <= limit:
+        return t
+    cut = t[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-–")
+    return cut + "…"
 
 
 def extract_snippet(entry, clean_headline):
@@ -550,6 +613,23 @@ def is_statistics_summary(text):
     return bool(STAT_PERIOD_RE.search(low) and STAT_TOTAL_RE.search(low))
 
 
+YEAR_RECAP_RE = re.compile(
+    r"\b\d{4}\s*['’`]?\s*(?:dan|den|tan|ten)\s+kalanlar"
+    r"|\byılın\s+(?:özeti|en\s+çok\s+konuşulan|öne\s+çıkan|damgasını\s+vuran)"
+    r"|\byıl(?:ın|a)?\s+damga\s+vuran"
+    r"|\bgeride\s+(?:kalan|bıraktığımız)\s+(?:yıl|\d{4})"
+    r"|\b\d{4}\s*['’`]?\s*(?:da|de|ta|te)\s+(?:neler\s+oldu|yaşananlar|gündeme\s+damga)"
+    r"|\b\d{4}\s+yılının\s+(?:özeti|en\s+çok|öne\s+çıkan)"
+    r"|\byıl\s+sonu\s+(?:özeti|değerlendirme)"
+)
+
+
+def is_year_end_recap(text):
+    """'2026'dan kalanlar | ...', 'Yılın en çok konuşulan davaları' gibi yıl sonu derleme haberleri
+    yeni olay değildir (olay zaten aylar önce raporlanmıştır)."""
+    return bool(YEAR_RECAP_RE.search(tr_lower(text or "")))
+
+
 NO_STAGE_ACTOR_RE = re.compile(r"\b(avukat\w*|müdafi\w*|savunma\w*)")
 NO_STAGE_REQUEST_RE = re.compile(r"\b(istedi|talep etti|talebinde bulundu|itiraz etti)\b")
 NEW_STAGE_RE = re.compile(
@@ -632,6 +712,9 @@ def pre_deduplicate_candidates(items, past_events):
         # Dönemsel istatistik özetleri (aylık/yıllık operasyon bilançoları) somut operasyon değildir
         if item.get("channel") in ("domestic", "social") and is_statistics_summary(core):
             print(f"İstatistik özeti elendi: {item['title'][:90]}")
+            continue
+        if item.get("channel") in ("domestic", "social") and is_year_end_recap(core):
+            print(f"Yıl sonu derlemesi elendi: {item['title'][:90]}")
             continue
         if is_same_past_event(item, past_events):
             continue
@@ -1466,6 +1549,16 @@ def call_gemini_with_fallback(client, prompt, schema, preferred_model=None):
     return None, None
 
 
+def make_gemini_client():
+    """İstek başına zaman aşımlı Gemini istemcisi (takılan istek çalışmayı saatlerce kilitlemesin).
+    Kütüphane sürümü http_options/timeout desteklemiyorsa düz istemciye düşer."""
+    try:
+        return genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
+    except Exception as e:
+        print(f"Gemini zaman aşımı ayarı uygulanamadı, varsayılan istemci kullanılıyor: {str(e)[:80]}")
+        return genai.Client(api_key=GEMINI_API_KEY)
+
+
 def build_analysis_prompt(batch):
     lines = []
     for c in batch:
@@ -1493,7 +1586,7 @@ KESİN ELEME KURALLARI:
    - ELE: bireysel tüketici şikayetleri; yalnızca görüş/eleştiri/çağrı içeren paylaşımlar (ör. 'Yasa dışı bahis reklamı ve karaborsa üzerinden kazanç sağlamak, Gs'ye serbest mi? Neden hiçbir yaptırım uygulanmıyor?' → ELE); eski davaların özet videoları ('X'in milyonları nereye gitti?'); dedikodu.
    - Sadece baş harf içeren rutin GBT/karakol haberlerini ('Şüpheli B.', 'V.S. GBT sorgusu' vb.) KESİNLİKLE ELE.
    - Açık bir şahıs, şirket, belediye, fenomen/yayıncı, yasa dışı bahis sitesi, kripto/finans platformu veya suç örgütü İSMİ içermeyen sıradan isimsiz Instagram/X ajans kopyalarını ('X ilde dolandırıcılık operasyonu: Y gözaltı' gibi zaten ulusal gazetelerde çıkan genel haber sayfası paylaşımlarını) KESİNLİKLE ELE. (Not: Ulusal Basın yani 'domestic' kanalındaki isimsiz emniyet operasyonları KALACAKTIR, bu kural sadece 'social' kanalı içindir.)
-4. GENEL GÜRÜLTÜ ENGELİ: Geçmiş yıllardaki kapanmış olayların belgesellerini, aktif adli işlem içermeyen siyasi polemikleri, rutin aylık/yıllık istatistik bültenlerini ve il/ilçe bazlı dönem özetlerini ('X ilinde bir ayda 18 operasyon yapıldı: 27 tutuklama', 'kasım ayında 312 operasyon' gibi), deprem/orman yangını/trafik kazası haberlerini ve bireysel tüketici/fatura/aidat şikayetlerini KESİNLİKLE ELE.
+4. GENEL GÜRÜLTÜ ENGELİ: Geçmiş yıllardaki kapanmış olayların belgesellerini, aktif adli işlem içermeyen siyasi polemikleri, rutin aylık/yıllık istatistik bültenlerini ve il/ilçe bazlı dönem özetlerini ('X ilinde bir ayda 18 operasyon yapıldı: 27 tutuklama', 'kasım ayında 312 operasyon' gibi), deprem/orman yangını/trafik kazası haberlerini (deprem sonrası bina yıkılması / müteahhit 'taksirle öldürme' davaları dahil), yıl sonu derleme/özet haberlerini ('2026'dan kalanlar', 'yılın en çok konuşulan davaları' gibi) ve bireysel tüketici/fatura/aidat şikayetlerini KESİNLİKLE ELE.
 4b. ULUSAL BASIN (channel: domestic): Haber yalnızca sanık/avukat beyanı, savunma, talep, itiraz dilekçesi, duruşma erteleme, tahliye talebi, köşe yazısı/yorum içeriyorsa ve YENİ bir adli/idari işlem (gözaltı, tutuklama, yakalama, ele geçirme, iddianame, dava açılması, mahkeme kararı/hüküm, MASAK/Resmî Gazete kararı, el koyma, kayyım) içermiyorsa ELE. Mahkemenin verdiği HÜKÜM veya iddianamenin kabulü YENİ işlemdir, KALIR. Küçük ölçekli uyuşturucu/kaçakçılık yakalamaları da somut adli operasyondur, KALIR.
 4c. RESMİ DUYURU (channel: official_web): Kaynağı 'INTERPOL Kırmızı Bülten (basın üzerinden)' olan kayıt yalnızca TÜRK VATANDAŞI bir şahıs hakkında somut kırmızı bülten / yakalama / iade gelişmesi varsa seçilir; yabancı uyruklu kişilerin Türkiye'de yakalanması ELE.
 5. ÇIKTI KURALLARI:
@@ -1501,7 +1594,7 @@ KESİN ELEME KURALLARI:
    - "entities": Metinde geçen şahıs, şirket, bahis sitesi veya örgüt adını yaz. İsim açıklanmamışsa (domestic operasyonlarda) hedef grubu kısaca belirtip '(İsim açıklanmadı)' ekle (ör. '19 Futbolcu ve 5 Hakem (İsim açıklanmadı)').
    - "clean_headline": Kayıt 'social' kanalındaysa uzun veya yarım kesilmiş paylaşım metnini en fazla 95 karakterlik düzgün, tam cümleli tek satır Türkçe haber başlığına dönüştür. Diğer kanallarda orijinal başlığı koru.
    - "reason": Başlıkla birebir örtüşen 1 cümlelik net Türkçe uyum riski özeti yaz. Yabancı dildeki kayıtlarda özet Türkçe olsun.
-   - "sk_fit": Haberdeki fiil 38 kategoriden birinin tanımına DOĞRUDAN giriyorsa 'DOGRUDAN' yaz. Girmiyorsa (yasa dışı tıbbi işlem, adi cinayet, bireysel kavga, iş kazası, trafik vb.) 'ZAYIF' yaz; benzetmeyle kategori uydurma.
+   - "sk_fit": Haberdeki fiil 38 kategoriden birinin tanımına DOĞRUDAN giriyorsa 'DOGRUDAN' yaz. Girmiyorsa (yasa dışı tıbbi işlem, adi cinayet, bireysel kavga, iş kazası, trafik, bina yıkılması/taksirle öldürme vb.) veya haberde suç türü hiç belirtilmiyorsa (yalnızca 'firari yakalandı/iade edildi' gibi) 'ZAYIF' yaz; benzetmeyle kategori uydurma.
 
 MASAK KATEGORİLERİ:
 {MASAK_CATEGORIES_TEXT}
@@ -1565,12 +1658,15 @@ def process_batch_safely(client, batch, working_model):
     return batch_results, (used_model or working_model)
 
 
-def deduplicate_findings(results, past_events, client, working_model):
+def deduplicate_findings(results, past_events, client, working_model, drops=None):
     if not results:
         return results
 
     # Önce Python seviyesinde geçmiş 15 gün kontrolü yap
+    before = len(results)
     results = [r for r in results if not is_same_past_event(r, past_events)]
+    for _ in range(before - len(results)):
+        count_drop(drops, "son 15 günde raporlanmış")
     if not results:
         return results
 
@@ -1595,7 +1691,8 @@ Aşağıda bugünkü MASAK uyum raporuna aday kayıtlar ve SON 15 GÜNDE ZATEN R
 
 GÖREVLERİN:
 1. GÜNLER ARASI TEKRAR ENGELİ: Aday kayıtlardan biri SON 15 GÜNDE ZATEN RAPORLANMIŞ bir olayı (ör. günler önce gazetede çıkan bir operasyon veya tutuklama haberinin bugün sosyal medyada tekrar paylaşılması) anlatıyorsa ve yeni bir adli aşama yoksa o kaydı ÇIKAR.
-2. BUGÜN İÇİ TEKİLLEŞTİRME: Aynı olayı anlatan birden fazla kayıt varsa sadece en kapsamlı 1 tanesini tut (öncelikle 'domestic' kanalını tercih et).
+   DİKKAT: Yalnızca suç türü ve il aynı diye ('Mersin'de uyuşturucu operasyonu', 'X'te yasa dışı bahis operasyonu' gibi kalıp başlıklar) eski vakayla EŞLEŞTİRME. Şahıs/kurum/örgüt adı veya gözaltı/tutuklama sayıları eski vakayla örtüşmüyorsa bu YENİ bir operasyondur, KORU.
+2. BUGÜN İÇİ TEKİLLEŞTİRME: Aynı olayı anlatan birden fazla kayıt varsa sadece en kapsamlı 1 tanesini tut (öncelikle 'domestic' kanalını tercih et). Aynı dava/soruşturma/duyurunun aynı gün farklı ayrıntılarla verilen haberleri de AYNI olaydır (ör. aynı mütalaanın farklı bölümlerini anlatan iki haber; aynı İçişleri duyurusunun birinde gözaltı, diğerinde tutuklama sayısının verilmesi).
 3. SON KALİTE KONTROLÜ:
    - Yabancı uyruklu isimsiz yolcuları ve Türkiye vatandaşı / Türkiye şirketi sanığı bulunmayan yabancı ülke haberlerini,
    - Somut kurum/şahıs adı içermeyen genel yorum yazılarını,
@@ -1620,10 +1717,20 @@ Yalnızca raporda KALMASI GEREKEN kayıtların kodlarını keep_ids listesinde d
     # Yüksek öncelikli ulusal basın kaydı tekilleştirmede tamamen yok olmasın
     if results and not kept:
         kept = [r for r in results if r["channel"] == "domestic" and r.get("is_high_priority")]
+    kept_ids = {id(r) for r in kept}
+    for r in results:
+        if id(r) not in kept_ids:
+            print(f"AI tekilleştirmede elendi: {str(r.get('title', ''))[:90]}")
+            count_drop(drops, "aynı olay / tekrar (AI)")
     return kept
 
 
-def apply_post_analysis_filters(results):
+def count_drop(drops, reason):
+    if drops is not None:
+        drops[reason] = drops.get(reason, 0) + 1
+
+
+def apply_post_analysis_filters(results, drops=None):
     """Gemini sonrası Python güvenlik ağı (deterministik kurallar). Atılan kayıtlar loglanır, maile basılmaz;
     analiz başarılı olduğu için URL'leri 'görüldü' sayılır."""
     kept = []
@@ -1635,15 +1742,28 @@ def apply_post_analysis_filters(results):
             drop_reason = "zorlama SK sınıflandırması (sk_fit=ZAYIF)"
         elif ch in ("domestic", "social") and any(is_statistics_summary(t) for t in titles):
             drop_reason = "dönemsel istatistik özeti"
+        elif ch in ("domestic", "social") and any(is_year_end_recap(t) for t in titles):
+            drop_reason = "yıl sonu özet/derleme haberi"
         elif ch == "domestic" and not r.get("is_high_priority") and any(is_no_new_stage(t) for t in titles):
             drop_reason = "yeni adli aşama yok (yalnız avukat/sanık talebi)"
         elif ch == "social" and is_unnamed_social(r):
             drop_reason = "sosyal medyada isim yok"
         if drop_reason:
             print(f"Analiz sonrası elendi ({drop_reason}): {str(r.get('title', ''))[:90]}")
+            count_drop(drops, DROP_LABELS.get(drop_reason, drop_reason))
             continue
         kept.append(r)
     return kept
+
+
+# Mailde gösterilen kısa elenme nedeni etiketleri
+DROP_LABELS = {
+    "zorlama SK sınıflandırması (sk_fit=ZAYIF)": "MASAK kategorisine uymuyor",
+    "dönemsel istatistik özeti": "istatistik özeti",
+    "yıl sonu özet/derleme haberi": "yıl sonu derlemesi",
+    "yeni adli aşama yok (yalnız avukat/sanık talebi)": "yeni adli aşama yok",
+    "sosyal medyada isim yok": "sosyal medyada isim yok",
+}
 
 
 def count_by_channel(items):
@@ -1660,7 +1780,7 @@ def analyze_all_items(all_items, past_events, funnel=None):
     for idx, item in enumerate(all_items, start=1001):
         item["item_code"] = f"KOD_{idx}"
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    client = make_gemini_client()
     results = []
     working_model = None
 
@@ -1680,7 +1800,8 @@ def analyze_all_items(all_items, past_events, funnel=None):
                 social_ai[r.get("platform", "Diğer")] = social_ai.get(r.get("platform", "Diğer"), 0) + 1
         print(f"Sosyal medya AI seçimi (platform bazında): {social_ai}")
 
-    results = apply_post_analysis_filters(results)
+    drops = funnel.setdefault("drops", {}) if funnel is not None else None
+    results = apply_post_analysis_filters(results, drops)
 
     failed = [c for c in all_items if c.get("_analysis_failed")]
     if failed:
@@ -1690,7 +1811,7 @@ def analyze_all_items(all_items, past_events, funnel=None):
             "Bu kayıtlar 'görüldü' olarak işaretlenmedi, sonraki çalışmada tekrar denenecek.",
         )
 
-    results = deduplicate_findings(results, past_events, client, working_model)
+    results = deduplicate_findings(results, past_events, client, working_model, drops)
     return results
 
 
@@ -1767,7 +1888,7 @@ def build_email_html(findings, official_updates, stats):
                     <strong>{esc(item.get('entities'))}</strong>
                 </td>
                 <td style="padding:10px; border:1px solid #ddd; vertical-align:top;">
-                    <a href="{esc(item.get('link'))}" style="color:#0056b3; text-decoration:none; font-weight:bold;">{esc(item.get('title'))}</a><br>
+                    <a href="{esc(item.get('link'))}" style="color:#0056b3; text-decoration:none; font-weight:bold;">{esc(display_title(item.get('title')))}</a><br>
                     <small style="color:#555;">Kaynak: {esc(item.get('source'))} — {esc(item.get('reason'))}</small>{extra_html}
                 </td>
             </tr>
@@ -1817,7 +1938,7 @@ def build_email_html(findings, official_updates, stats):
                         <strong>{esc(u.get('entity'))}</strong>
                     </td>
                     <td style="padding:10px; border:1px solid #ddd; vertical-align:top;">
-                        <a href="{esc(u.get('link'))}" style="color:#0056b3; text-decoration:none; font-weight:bold;">Resmi Kayıt / Duyuru Bağlantısı</a><br>
+                        <a href="{esc(u.get('link'))}" style="color:#0056b3; text-decoration:none; font-weight:bold;">{esc(u.get('link_label') or 'Resmi Kayıt / Duyuru Bağlantısı')}</a>{f' · <a href="{esc(u["extra_link"])}" style="color:#0056b3; text-decoration:none;">{esc(u.get("extra_link_label") or "Resmi kaynak")}</a>' if u.get('extra_link') else ''}<br>
                         <small style="color:#555;">{esc(u.get('detail'))}</small>
                     </td>
                 </tr>
@@ -1912,11 +2033,14 @@ def build_email_html(findings, official_updates, stats):
             Resmi Liste (TR) Yeni Kayıt: <strong>{len(official_updates)}</strong> |
             Net Raporlanan Risk: <strong>{len(findings) + len(official_updates)}</strong>
             {f'<br><span style="font-size:12px; color:#555;">Huni (aday → ön-eleme sonrası → AI seçimi → rapor): {esc(stats["funnel_text"])}</span>' if stats.get("funnel_text") else ""}
+            {f'<br><span style="font-size:12px; color:#555;">AI seçimi sonrası elenenler: {esc(stats["drops_text"])}</span>' if stats.get("drops_text") else ""}
+            {f'<br><span style="font-size:12px; color:#b71c1c;">⏱ Bu rapor planlanan saatten geç üretildi ({RUN_STARTED.strftime("%H:%M")} TSİ). Olası sebep GitHub zamanlayıcı gecikmesidir; haber kapsamı etkilenmez (son 36 saat taranır).</span>' if stats.get("late_run") else ""}
         </div>
         {body_sections}
         <hr style="margin-top:30px; border:none; border-top:1px solid #eee;">
         <p style="font-size:11px; color:#888;">
             Kapsam: Ulusal Haber ve Ekonomi Basını, Yurt Dışı Basın (TR Bağlantılı), Sosyal Medya (X, Instagram, TikTok, YouTube, LinkedIn, Şikayetvar, Ekşi Sözlük) ve Resmi Listeler — Yalnızca Türk Vatandaşı / Türkiye Şirketi Bağlantılı (Resmî Gazete/MASAK, T.C. İçişleri, FBI, INTERPOL, BM, OFAC, UK/NCA, AB, Kanada).
+            {f'<br>{esc(stats["timing_text"])}' if stats.get("timing_text") else ""}
         </p>
     </body>
     </html>
@@ -1958,9 +2082,44 @@ def merge_official_today(seen_data, today_iso, structural_updates):
     return structural_updates
 
 
+def trigger_label():
+    if IS_EXTERNAL_SCHEDULED:
+        return "dış zamanlayıcı"
+    if IS_MANUAL_RUN:
+        return "elle çalıştırma"
+    if GITHUB_EVENT == "schedule":
+        return "GitHub zamanlayıcısı (yedek)"
+    return GITHUB_EVENT or "yerel çalıştırma"
+
+
+def run_timing_text():
+    """Mail altbilgisi: taramanın ne zaman başladığı, ne kadar sürdüğü, neyle tetiklendiği."""
+    minutes = max(1, round((datetime.now(TR_TZ) - RUN_STARTED).total_seconds() / 60))
+    return f"Tarama zamanı: {RUN_STARTED.strftime('%d.%m.%Y %H:%M')} TSİ başladı, ~{minutes} dk sürdü · Tetikleyici: {trigger_label()}"
+
+
+def is_late_run():
+    return (not IS_MANUAL_RUN) and RUN_STARTED.hour >= LATE_RUN_HOUR
+
+
 def main():
     seen_data = load_seen()
     today_iso = datetime.now(TR_TZ).strftime("%Y-%m-%d")
+
+    # Aynı gün çift mail koruması: dış zamanlayıcı + GitHub yedek tetikleyicileri aynı gün birden çok kez
+    # çalışabilir; günün raporu bir kez gönderildiyse sonraki zamanlanmış çalışmalar mail atmadan çıkar.
+    # (Elle "Run workflow" bu korumaya takılmaz.)
+    if not IS_MANUAL_RUN and seen_data.get("last_report_date") == today_iso:
+        print(
+            f"Bugünün ({today_iso}) raporu zaten gönderildi (son çalışma: {seen_data.get('last_run')}); "
+            f"bu tetikleme ({trigger_label()}) mail göndermeden sonlandırılıyor."
+        )
+        return
+    # Önceki günün GitHub tetiklemesi 20+ saat gecikip gece yarısından sonra başlarsa gece mail atmasın;
+    # günün raporunu sabah tetikleyicisi gönderir.
+    if GITHUB_EVENT == "schedule" and RUN_STARTED.hour < 6:
+        print(f"Gece {RUN_STARTED.strftime('%H:%M')} TSİ'de başlayan gecikmiş zamanlanmış tetikleme atlandı.")
+        return
 
     seen_urls = set() if IS_MANUAL_RUN else set(seen_data["urls"])
     past_events = [
@@ -2004,23 +2163,31 @@ def main():
             # (ör. 23.12 'DHKP/C operasyonu') 2. bölüme değil, normal ulusal basın akışına girer.
             f["channel"] = "domestic"
             f["is_high_priority"] = compute_high_priority(f)
+        extra_link = None
         if f["channel"] == "official_web":
             moved_agency = f["source"]
         elif is_official_freeze_news(f):
-            moved_agency = f["source"]
+            # Kurum sütununda gazete adı değil kararın kendisi görünsün; isim listesi Resmî Gazete'de
+            moved_agency = FREEZE_PRESS_AGENCY
+            extra_link = (resmi_gazete_issue_url(RUN_STARTED), "Resmî Gazete (bugünkü sayı — isim listesi)")
         elif is_interpol_news(f):
             moved_agency = INTERPOL_PRESS_AGENCY
         if moved_agency:
             detail = f["reason"]
             if f["channel"] != "official_web" or moved_agency == INTERPOL_PRESS_AGENCY:
                 detail = f"{f['reason']} (Kaynak: {f['source']})"
-            official_updates.append({
+            update = {
                 "agency": moved_agency,
                 "status": "RESMİ DUYURU / KARAR",
                 "entity": f["entities"] if "İsim açıklanmadı" not in f["entities"] else f["title"],
                 "detail": detail,
                 "link": f["link"],
-            })
+            }
+            if f["channel"] != "official_web":
+                update["link_label"] = "Haber Bağlantısı"
+            if extra_link:
+                update["extra_link"], update["extra_link_label"] = extra_link
+            official_updates.append(update)
             moved_findings.append(f)
         else:
             news_findings.append(f)
@@ -2036,6 +2203,10 @@ def main():
         )
     stats["funnel_text"] = " | ".join(funnel_parts)
     print(f"Huni -> {stats['funnel_text']}")
+    drops = funnel.get("drops") or {}
+    if drops:
+        stats["drops_text"] = " · ".join(f"{k}: {v}" for k, v in sorted(drops.items(), key=lambda kv: -kv[1]))
+        print(f"Elenme nedenleri -> {stats['drops_text']}")
     social_platforms = {}
     for c in raw_all_candidates:
         if c.get("channel") == "social":
@@ -2047,8 +2218,16 @@ def main():
         f"Rapor özeti -> Ham Aday: {len(raw_all_candidates)}, Tekil Aday: {len(filtered_candidates)}, Raporlanan: {total_reported}"
     )
 
+    stats["timing_text"] = run_timing_text()
+    stats["late_run"] = is_late_run()
     html_out = build_email_html(news_findings, official_updates, stats)
     send_email(html_out, total_reported)
+    if not IS_MANUAL_RUN:
+        seen_data["last_report_date"] = today_iso
+    seen_data["last_run_info"] = {
+        "started": RUN_STARTED.strftime("%Y-%m-%d %H:%M:%S"),
+        "trigger": trigger_label(),
+    }
 
     seen_data["urls"].extend(
         [c["link"] for c in raw_all_candidates if c.get("link") and not c.get("_analysis_failed")]
