@@ -2,15 +2,31 @@ name: Gunluk MASAK Medya Taramasi
 
 on:
   schedule:
-    - cron: '47 4 * * *' # TSİ 07:47'de tetiklenir, 08:00-08:50 arası maile düşer
-  workflow_dispatch: # İstediğin an manuel test etmek için
+    # YEDEK tetikleyiciler. GitHub zamanlanmış çalışmaları yoğunlukta saatlerce geciktirebilir
+    # (27-29.12.2026'da mailler 14:36 / 18:10 / 16:13'te geldi). Asıl sabah tetiklemesi dış
+    # zamanlayıcıdan (cron-job.org -> workflow_dispatch, zamanli=true) gelir.
+    # Günün raporu bir kez gönderildiyse sonraki tetiklemeler mail atmadan ~1 dk'da çıkar.
+    - cron: '17 4 * * *' # TSİ 07:17
+    - cron: '47 4 * * *' # TSİ 07:47
+  workflow_dispatch:
+    inputs:
+      zamanli:
+        description: 'Günlük zamanlanmış çalışma gibi davran (dış zamanlayıcı kullanır; elle testte işaretlemeyin)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write # seen_news.json dosyasını güncelleyebilmesi için
 
+# Aynı anda iki tarama çalışmasın: ikinci tetikleme birincinin hafıza kaydını görerek başlar (çift mail olmaz)
+concurrency:
+  group: masak-gunluk-tarama
+  cancel-in-progress: false
+
 jobs:
   run-scanner:
     runs-on: ubuntu-latest
+    timeout-minutes: 120 # takılan bir çalışma 6 saat beklemesin; sonraki tetikleme yeniden dener
     steps:
       - name: Depoyu indir
         uses: actions/checkout@v4
@@ -28,7 +44,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          RECIPIENT_EMAIL: "ibrahim.aydin2@turkcell.com.tr, ilknur.kayiranak@consultant.turkcell.com.tr, bilal.cetinkaya@turkcell.com.tr"
+          RECIPIENT_EMAIL: "ibrahim.aydin2@turkcell.com.tr, ilknur.kayiranak@consultant.turkcell.com.tr, bilal.cetinkaya@turkcell.com.tr, PAYCELL-UYUM@turkcell.com.tr"
+          ZAMANLI_TETIK: ${{ github.event_name == 'workflow_dispatch' && inputs.zamanli && 'true' || 'false' }}
         run: python masak_monitor.py
 
       - name: Taranan haber hafızasını güncelle
